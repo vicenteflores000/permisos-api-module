@@ -2,9 +2,11 @@
 
 namespace Tests\Feature;
 
+use App\Models\LogSistema;
 use App\Models\PermisoSaldo;
 use App\Models\PermisoSolicitud;
 use App\Models\PermisoTrazabilidadFirma;
+use App\Models\User;
 use Carbon\Carbon;
 use Illuminate\Console\Scheduling\Schedule;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -94,14 +96,14 @@ class PermisosApiTest extends TestCase
         $solicitudId = $response->json('data.id');
 
         // Verificar descuento en saldo
-        $saldo = PermisoSaldo::where('insamu_user_id', 'USR_100')->where('anio', 2026)->first();
+        $saldo = PermisoSaldo::where('insamu_user_id', 'usr_100')->where('anio', 2026)->first();
         $this->assertEquals(2.0, $saldo->dias_usados);
         $this->assertEquals(4.0, $saldo->dias_disponibles);
 
         // Verificar creación de firma inicial
         $this->assertDatabaseHas('permiso_trazabilidad_firmas', [
             'permiso_id' => $solicitudId,
-            'insamu_visador_id' => 'VIS_JEFE_01',
+            'insamu_visador_id' => 'vis_jefe_01',
             'rol_firma' => 'Jefatura',
             'estado_firma' => 'pendiente',
             'es_subrogante' => 0,
@@ -114,7 +116,7 @@ class PermisosApiTest extends TestCase
         $this->assertDatabaseHas('logs_sistema', [
             'accion' => 'CREACION_SOLICITUD',
             'entidad_id' => $solicitudId,
-            'insamu_user_id' => 'USR_100',
+            'insamu_user_id' => 'usr_100',
         ]);
     }
 
@@ -202,7 +204,7 @@ class PermisosApiTest extends TestCase
         // Se creó la firma para Dirección en estado pendiente
         $this->assertDatabaseHas('permiso_trazabilidad_firmas', [
             'permiso_id' => $solicitud->id,
-            'insamu_visador_id' => 'VIS_DIR_01',
+            'insamu_visador_id' => 'vis_dir_01',
             'rol_firma' => 'Dirección',
             'estado_firma' => 'pendiente',
         ]);
@@ -324,7 +326,7 @@ class PermisosApiTest extends TestCase
         $response->assertStatus(200)
             ->assertJsonPath('status', 'success')
             ->assertJsonPath('data.firma_subrogante.es_subrogante', true)
-            ->assertJsonPath('data.firma_subrogante.insamu_visador_id', 'VIS_SUBROGANTE');
+            ->assertJsonPath('data.firma_subrogante.insamu_visador_id', 'vis_subrogante');
 
         $nuevoToken = $response->json('data.nuevo_token');
         $this->assertNotEmpty($nuevoToken);
@@ -367,7 +369,7 @@ class PermisosApiTest extends TestCase
         // Verificar que la firma del subrogante tiene es_subrogante = true y estado aprobado
         $this->assertDatabaseHas('permiso_trazabilidad_firmas', [
             'permiso_id' => $solicitud->id,
-            'insamu_visador_id' => 'VIS_SUBROGANTE',
+            'insamu_visador_id' => 'vis_subrogante',
             'es_subrogante' => 1,
             'estado_firma' => 'aprobado',
         ]);
@@ -671,7 +673,7 @@ class PermisosApiTest extends TestCase
             ->getJson('/api/permisos?insamu_user_id=USR_FILTER_1');
         $resUser->assertStatus(200)
             ->assertJsonCount(1, 'data.data')
-            ->assertJsonPath('data.data.0.insamu_user_id', 'USR_FILTER_1');
+            ->assertJsonPath('data.data.0.insamu_user_id', 'usr_filter_1');
 
         // Filtrar por estado
         $resEstado = $this->withHeaders($this->headers())
@@ -749,7 +751,7 @@ class PermisosApiTest extends TestCase
             ->assertJsonPath('status', 'success');
 
         $this->assertDatabaseHas('permisos_saldos', [
-            'insamu_user_id' => 'USR_RRHH_INDIV',
+            'insamu_user_id' => 'usr_rrhh_indiv',
             'anio' => 2026,
             'tipo_permiso' => PermisoSaldo::TIPO_FERIADO_LEGAL,
             'dias_totales' => 20.0,
@@ -757,7 +759,7 @@ class PermisosApiTest extends TestCase
         ]);
 
         $this->assertDatabaseHas('permisos_saldos', [
-            'insamu_user_id' => 'USR_RRHH_INDIV',
+            'insamu_user_id' => 'usr_rrhh_indiv',
             'anio' => 2026,
             'tipo_permiso' => PermisoSaldo::TIPO_COMPENSACION_TIEMPO,
             'dias_totales' => 8.5,
@@ -802,12 +804,12 @@ class PermisosApiTest extends TestCase
             ->assertJsonPath('resumen.total_procesados', 2);
 
         $this->assertDatabaseHas('permisos_saldos', [
-            'insamu_user_id' => 'USR_MASS_1',
+            'insamu_user_id' => 'usr_mass_1',
             'tipo_permiso' => PermisoSaldo::TIPO_FERIADO_LEGAL,
             'dias_totales' => 15.0,
         ]);
         $this->assertDatabaseHas('permisos_saldos', [
-            'insamu_user_id' => 'USR_MASS_2',
+            'insamu_user_id' => 'usr_mass_2',
             'tipo_permiso' => PermisoSaldo::TIPO_FERIADO_LEGAL,
             'dias_totales' => 25.0,
         ]);
@@ -831,12 +833,12 @@ class PermisosApiTest extends TestCase
             ->assertJsonPath('resumen.total_procesados', 2);
 
         $this->assertDatabaseHas('permisos_saldos', [
-            'insamu_user_id' => 'CSV_USER_A',
+            'insamu_user_id' => 'csv_user_a',
             'tipo_permiso' => PermisoSaldo::TIPO_FERIADO_LEGAL,
             'dias_totales' => 15.0,
         ]);
         $this->assertDatabaseHas('permisos_saldos', [
-            'insamu_user_id' => 'CSV_USER_B',
+            'insamu_user_id' => 'csv_user_b',
             'tipo_permiso' => PermisoSaldo::TIPO_COMPENSACION_TIEMPO,
             'dias_totales' => 6.0,
         ]);
@@ -937,7 +939,7 @@ class PermisosApiTest extends TestCase
             ->postJson('/api/permisos', $solicitudPayload);
 
         $crearExitoRes->assertStatus(201);
-        $this->assertEquals(10.0, PermisoSaldo::where('insamu_user_id', 'USR_BLOQUEO')->where('anio', 2026)->where('tipo_permiso', PermisoSaldo::TIPO_FERIADO_LEGAL)->first()->cantidad_disponible);
+        $this->assertEquals(10.0, PermisoSaldo::where('insamu_user_id', 'usr_bloqueo')->where('anio', 2026)->where('tipo_permiso', PermisoSaldo::TIPO_FERIADO_LEGAL)->first()->cantidad_disponible);
     }
 
     /**
@@ -976,7 +978,7 @@ class PermisosApiTest extends TestCase
         $this->assertEquals(0, $exitCode);
 
         // 4. Verificar que se crearon registros de saldo para 2027 con exactamente 6 días totales y 0 usados
-        $saldo2027User1 = PermisoSaldo::where('insamu_user_id', 'DOC_ACTIVO_1')
+        $saldo2027User1 = PermisoSaldo::where('insamu_user_id', 'doc_activo_1')
             ->where('anio', 2027)
             ->where('tipo_permiso', PermisoSaldo::TIPO_ADMINISTRATIVO)
             ->first();
@@ -987,7 +989,7 @@ class PermisosApiTest extends TestCase
         $this->assertEquals(6.0, $saldo2027User1->dias_disponibles);
 
         // 5. Vencimiento estricto: Los 4 días sobrantes de 2026 de DOC_ACTIVO_2 NO se traspasan ni se suman a 2027
-        $saldo2027User2 = PermisoSaldo::where('insamu_user_id', 'DOC_ACTIVO_2')
+        $saldo2027User2 = PermisoSaldo::where('insamu_user_id', 'doc_activo_2')
             ->where('anio', 2027)
             ->where('tipo_permiso', PermisoSaldo::TIPO_ADMINISTRATIVO)
             ->first();
@@ -1047,7 +1049,7 @@ class PermisosApiTest extends TestCase
             ->assertJsonPath('status', 'success')
             ->assertJsonPath('data.dias_solicitados', 3);
 
-        $saldo = PermisoSaldo::where('insamu_user_id', 'USR_CALC_FECHAS')->where('anio', 2026)->first();
+        $saldo = PermisoSaldo::where('insamu_user_id', 'usr_calc_fechas')->where('anio', 2026)->first();
         $this->assertEquals(3.0, $saldo->dias_usados);
         $this->assertEquals(3.0, $saldo->dias_disponibles);
     }
@@ -1886,7 +1888,7 @@ class PermisosApiTest extends TestCase
         $this->assertStringContainsString('04/12/2026, 07/12/2026', $htmlPdf);
 
         // Descontó exactamente 2 días del saldo
-        $saldo = PermisoSaldo::where('insamu_user_id', $userId)->where('anio', 2026)->first();
+        $saldo = PermisoSaldo::where('insamu_user_id', strtolower($userId))->where('anio', 2026)->first();
         $this->assertEquals(2.0, $saldo->dias_usados);
 
         // Solicitar el Sábado 2026-12-05 (día no elegido entre medio) NO debe generar falso solapamiento
@@ -1956,7 +1958,7 @@ class PermisosApiTest extends TestCase
             ]);
             $res2027->assertStatus(201)->assertJsonPath('data.fecha_inicio', '2027-01-04');
 
-            $saldo2027 = PermisoSaldo::where('insamu_user_id', $userId)
+            $saldo2027 = PermisoSaldo::where('insamu_user_id', strtolower($userId))
                 ->where('anio', 2027)
                 ->first();
             $this->assertNotNull($saldo2027);
@@ -1976,5 +1978,244 @@ class PermisosApiTest extends TestCase
         } finally {
             Carbon::setTestNow();
         }
+    }
+
+    public function test_api_rechaza_clave_defecto_cuando_api_secret_key_no_esta_configurada(): void
+    {
+        config(['insamu.api_secret_key' => null]);
+
+        $this->withHeaders(['X-API-SECRET-KEY' => 'default_insamu_secret_change_me'])
+            ->getJson('/api/ping')
+            ->assertStatus(500);
+    }
+
+    public function test_verificar_token_invalido_con_id_numerico_no_filtra_solicitud(): void
+    {
+        $solicitud = PermisoSolicitud::create([
+            'insamu_user_id' => 'func.token@salud.cl',
+            'tipo_permiso' => 'Permiso Administrativo',
+            'fecha_inicio' => '2026-10-10',
+            'fecha_fin' => '2026-10-10',
+            'dias_solicitados' => 1.0,
+            'estado' => PermisoSolicitud::ESTADO_PENDIENTE_VISATURA,
+        ]);
+
+        $this->withHeaders($this->headers())
+            ->getJson("/api/firmas/verificar-token/revocado-{$solicitud->id}")
+            ->assertStatus(404)
+            ->assertJsonPath('valido', false);
+    }
+
+    public function test_adjuntos_bloquean_bypass_y_path_traversal_y_limpian_huerfanos(): void
+    {
+        $disco = config('filesystems.default', 'local');
+        Storage::fake($disco);
+
+        // 1. Enviar archivo_adjunto_url desde cliente NO salta archivo obligatorio
+        $this->withHeaders($this->headers())->postJson('/api/permisos', [
+            'insamu_user_id' => 'usr.adjunto@salud.cl',
+            'tipo_permiso' => 'fallecimiento_familiar',
+            'fecha_inicio' => '2026-10-12',
+            'fecha_fin' => '2026-10-14',
+            'dias_solicitados' => 3.0,
+            'insamu_visador_id' => 'jefe@salud.cl',
+            'archivo_adjunto_url' => 'adjuntos_permisos/ajeno.pdf',
+        ])->assertStatus(422)
+            ->assertJsonValidationErrors(['archivo']);
+
+        // 2. Si falla crearSolicitud (ej. saldo insuficiente), borra el archivo subido
+        PermisoSaldo::create([
+            'insamu_user_id' => 'usr.adjunto@salud.cl',
+            'anio' => 2026,
+            'tipo_permiso' => PermisoSaldo::TIPO_ADMINISTRATIVO,
+            'dias_totales' => 6.0,
+            'dias_usados' => 6.0,
+        ]);
+
+        $this->withHeaders($this->headers())->post('/api/permisos', [
+            'insamu_user_id' => 'usr.adjunto@salud.cl',
+            'tipo_permiso' => 'Permiso Administrativo',
+            'fecha_inicio' => '2026-10-15',
+            'fecha_fin' => '2026-10-15',
+            'dias_solicitados' => 1.0,
+            'insamu_visador_id' => 'jefe@salud.cl',
+            'archivo' => UploadedFile::fake()->create('no_debe_quedar.pdf', 50, 'application/pdf'),
+        ])->assertStatus(422);
+
+        $this->assertEmpty(Storage::disk($disco)->allFiles('adjuntos_permisos'));
+
+        // 3. Al reemplazar adjunto, borra el anterior y actualiza archivo_adjunto_nombre
+        $solicitud = PermisoSolicitud::create([
+            'insamu_user_id' => 'usr.adjunto@salud.cl',
+            'tipo_permiso' => 'fallecimiento_familiar',
+            'fecha_inicio' => '2026-10-18',
+            'fecha_fin' => '2026-10-19',
+            'dias_solicitados' => 2.0,
+            'estado' => PermisoSolicitud::ESTADO_PENDIENTE_VISATURA,
+        ]);
+
+        $this->withHeaders($this->headers())
+            ->post("/api/permisos/{$solicitud->id}/adjunto", [
+                'archivo' => UploadedFile::fake()->create('primero.pdf', 50, 'application/pdf'),
+            ])->assertStatus(200);
+
+        $solicitud->refresh();
+        $primeraRuta = $solicitud->archivo_adjunto_url;
+        $this->assertEquals('primero.pdf', $solicitud->archivo_adjunto_nombre);
+
+        $this->withHeaders($this->headers())
+            ->post("/api/permisos/{$solicitud->id}/adjunto", [
+                'archivo' => UploadedFile::fake()->create('segundo.pdf', 50, 'application/pdf'),
+            ])->assertStatus(200);
+
+        $solicitud->refresh();
+        $this->assertEquals('segundo.pdf', $solicitud->archivo_adjunto_nombre);
+        Storage::disk($disco)->assertMissing($primeraRuta);
+        Storage::disk($disco)->assertExists($solicitud->archivo_adjunto_url);
+
+        // 4. Ruta manipulada fuera de adjuntos_permisos/ devuelve 404
+        $solicitud->archivo_adjunto_url = '../.env';
+        $solicitud->save();
+
+        $this->withHeaders($this->headers())
+            ->getJson("/api/permisos/{$solicitud->id}/adjunto")
+            ->assertStatus(404);
+    }
+
+    public function test_saldos_normalizan_mayusculas_sin_duplicar_y_csv_rechaza_valores_invalidos(): void
+    {
+        PermisoSaldo::create([
+            'insamu_user_id' => 'juan@salud.cl',
+            'anio' => 2026,
+            'tipo_permiso' => PermisoSaldo::TIPO_ADMINISTRATIVO,
+            'dias_totales' => 6.0,
+            'dias_usados' => 2.0,
+        ]);
+
+        // Masivo con mayúsculas no revienta por unique ni duplica fila
+        $this->withHeaders($this->headers())->postJson('/api/saldos/masivo', [
+            'anio' => 2026,
+            'records' => [
+                [
+                    'insamu_user_id' => 'Juan@Salud.CL',
+                    'tipo_permiso' => 'feriado_legal',
+                    'dias_totales' => 20.0,
+                ],
+            ],
+        ])->assertStatus(200);
+
+        $this->assertEquals(1, PermisoSaldo::where('insamu_user_id', 'juan@salud.cl')
+            ->where('anio', 2026)
+            ->where('tipo_permiso', PermisoSaldo::TIPO_ADMINISTRATIVO)
+            ->count());
+
+        // CSV con filas negativas o fuera de tope registra errores y no guarda basura
+        $csvContent = "insamu_user_id,anio,dias_feriado_legal,dias_administrativos,horas_compensacion\n"
+            ."BAD_NEG,2026,-5,6,0\n"
+            ."BAD_ADMIN,2026,15,99,0\n"
+            ."OK_USER,2026,15,6,4\n";
+
+        $csvFile = UploadedFile::fake()->createWithContent('saldos_mix.csv', $csvContent);
+
+        $resCsv = $this->withHeaders($this->headers())
+            ->post('/api/rrhh/saldos/carga-masiva', [
+                'archivo_csv' => $csvFile,
+                'anio_defecto' => 2026,
+            ]);
+
+        $resCsv->assertStatus(200)
+            ->assertJsonPath('resumen.total_procesados', 1)
+            ->assertJsonCount(2, 'resumen.errores');
+
+        $this->assertDatabaseMissing('permisos_saldos', ['insamu_user_id' => 'bad_neg']);
+        $this->assertDatabaseMissing('permisos_saldos', ['insamu_user_id' => 'bad_admin']);
+        $this->assertDatabaseHas('permisos_saldos', ['insamu_user_id' => 'ok_user', 'tipo_permiso' => PermisoSaldo::TIPO_FERIADO_LEGAL]);
+    }
+
+    public function test_logs_no_exponen_tokens_paginacion_acotada_y_update_o_anulacion_protegidos(): void
+    {
+        $resCreate = $this->withHeaders($this->headers())->postJson('/api/permisos', [
+            'insamu_user_id' => 'auditoria@salud.cl',
+            'tipo_permiso' => 'Permiso Administrativo',
+            'fecha_inicio' => '2026-11-05',
+            'fecha_fin' => '2026-11-05',
+            'dias_solicitados' => 1.0,
+            'insamu_visador_id' => 'jefe.audit@salud.cl',
+            'motivo' => 'Motivo inicial',
+        ]);
+        $resCreate->assertStatus(201);
+        $solicitudId = $resCreate->json('data.id');
+
+        // 1. El log de creación no guarda el token_correo en texto plano
+        $logCreacion = LogSistema::where('accion', 'CREACION_SOLICITUD')->where('entidad_id', $solicitudId)->firstOrFail();
+        $this->assertArrayNotHasKey('token_correo', $logCreacion->detalles);
+        $this->assertTrue($logCreacion->detalles['token_generado']);
+
+        // 2. PUT update bloquea a otro usuario y audita cuando lo hace el dueño
+        $this->withHeaders($this->headers())->putJson("/api/permisos/{$solicitudId}", [
+            'insamu_user_id' => 'otro@salud.cl',
+            'motivo' => 'Intento ajeno',
+        ])->assertStatus(422);
+
+        $this->withHeaders($this->headers())->putJson("/api/permisos/{$solicitudId}", [
+            'insamu_user_id' => 'auditoria@salud.cl',
+            'motivo' => 'Motivo actualizado',
+        ])->assertStatus(200);
+
+        $this->assertDatabaseHas('logs_sistema', [
+            'accion' => 'ACTUALIZACION_SOLICITUD',
+            'entidad_id' => $solicitudId,
+        ]);
+
+        // 3. anularDirecto no permite anular una solicitud en pendiente_anulacion
+        PermisoSolicitud::whereKey($solicitudId)->update(['estado' => PermisoSolicitud::ESTADO_PENDIENTE_ANULACION]);
+        $this->withHeaders($this->headers())->postJson("/api/permisos/{$solicitudId}/anular-directo", [
+            'insamu_user_id' => 'auditoria@salud.cl',
+        ])->assertStatus(422);
+
+        // 4. Paginación respeta per_page=25 en permisos y acota per_page=99999 en logs
+        $this->withHeaders($this->headers())
+            ->getJson('/api/permisos?per_page=25')
+            ->assertStatus(200)
+            ->assertJsonPath('data.per_page', 25);
+
+        $this->withHeaders($this->headers())
+            ->getJson('/api/logs?per_page=99999')
+            ->assertStatus(200)
+            ->assertJsonPath('data.per_page', 200);
+    }
+
+    public function test_cron_anual_preserva_dias_usados_anticipados_y_no_crea_saldos_desde_tabla_users(): void
+    {
+        // Funcionario pidió 2 días de enero 2027 en diciembre 2026
+        PermisoSaldo::create([
+            'insamu_user_id' => 'anticipado@salud.cl',
+            'anio' => 2027,
+            'tipo_permiso' => PermisoSaldo::TIPO_ADMINISTRATIVO,
+            'dias_totales' => 6.0,
+            'dias_usados' => 2.0,
+        ]);
+
+        // Registro residual en tabla users que no debe recibir saldo
+        User::factory()->create(['name' => 'Test User']);
+
+        $exitCode = Artisan::call('permisos:asignar-administrativos-anuales', [
+            '--anio' => 2027,
+        ]);
+        $this->assertEquals(0, $exitCode);
+
+        $saldo2027 = PermisoSaldo::where('insamu_user_id', 'anticipado@salud.cl')
+            ->where('anio', 2027)
+            ->where('tipo_permiso', PermisoSaldo::TIPO_ADMINISTRATIVO)
+            ->firstOrFail();
+
+        $this->assertEquals(6.0, $saldo2027->dias_totales);
+        $this->assertEquals(2.0, $saldo2027->dias_usados);
+        $this->assertEquals(4.0, $saldo2027->dias_disponibles);
+
+        $this->assertDatabaseMissing('permisos_saldos', [
+            'insamu_user_id' => 'test user',
+            'anio' => 2027,
+        ]);
     }
 }

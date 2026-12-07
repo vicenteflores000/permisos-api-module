@@ -13,6 +13,10 @@ use Illuminate\Validation\ValidationException;
 
 class PermisoService
 {
+    public function __construct(
+        protected SolapamientoFechasValidator $solapamientoValidator = new SolapamientoFechasValidator
+    ) {}
+
     /**
      * Determina si el tipo de permiso corresponde a Sin Goce de Remuneraciones.
      */
@@ -39,7 +43,7 @@ class PermisoService
         $mesEvaluar = $mes ?? (int) now()->month;
 
         $solicitudesActivas = PermisoSolicitud::query()
-            ->whereRaw('LOWER(insamu_user_id) = ?', [$userLower])
+            ->where('insamu_user_id', $userLower)
             ->whereYear('fecha_inicio', $anio)
             ->whereNotIn('estado', [
                 PermisoSolicitud::ESTADO_RECHAZADO,
@@ -77,17 +81,22 @@ class PermisoService
     }
 
     /**
-     * Busca el registro de saldo de un usuario de forma insensible a mayúsculas/minúsculas.
+     * Busca el registro de saldo de un usuario (normalizado a minúsculas) con bloqueo opcional.
      */
-    protected function buscarSaldoUsuario(string $userId, int $anio, string $tipoSaldo): ?PermisoSaldo
+    protected function buscarSaldoUsuario(string $userId, int $anio, string $tipoSaldo, bool $forUpdate = false): ?PermisoSaldo
     {
         $userLower = strtolower(trim($userId));
 
-        return PermisoSaldo::query()
-            ->whereRaw('LOWER(insamu_user_id) = ?', [$userLower])
+        $query = PermisoSaldo::query()
+            ->where('insamu_user_id', $userLower)
             ->where('anio', $anio)
-            ->where('tipo_permiso', $tipoSaldo)
-            ->first();
+            ->where('tipo_permiso', $tipoSaldo);
+
+        if ($forUpdate) {
+            $query->lockForUpdate();
+        }
+
+        return $query->first();
     }
 
     /**
@@ -95,7 +104,7 @@ class PermisoService
      */
     public function crearSolicitud(array $datos): PermisoSolicitud
     {
-        $fechasSeleccionadas = $this->normalizarFechasSeleccionadas($datos['fechas_seleccionadas'] ?? null);
+        $fechasSeleccionadas = $this->solapamientoValidator->normalizarFechas($datos['fechas_seleccionadas'] ?? null);
         if (! empty($fechasSeleccionadas)) {
             $datos['fechas_seleccionadas'] = $fechasSeleccionadas;
             $datos['fecha_inicio'] = $fechasSeleccionadas[0];
@@ -137,7 +146,7 @@ class PermisoService
 
         $anio = $fechaInicio->year;
         $mes = $fechaInicio->month;
-        $userId = trim((string) $datos['insamu_user_id']);
+        $userId = strtolower(trim((string) $datos['insamu_user_id']));
         $datos['insamu_user_id'] = $userId;
 
         $tipoPermisoRaw = (string) ($datos['tipo_permiso'] ?? 'administrativo');
@@ -177,21 +186,21 @@ class PermisoService
         $unidad = ($tipoSaldo === PermisoSaldo::TIPO_COMPENSACION_TIEMPO) ? 'horas' : 'días';
         $jornada = (string) ($datos['jornada'] ?? ($diasSolicitados == 0.5 ? 'Mañana' : (! empty($horasSolicitadas) ? 'Horas' : 'Completa')));
 
-        // Validar que no existan solapamientos incompatibles con solicitudes activas previas
-        $this->validarSolapamientoFechas(
-            $userId,
-            $datos['rut_solicitante'] ?? null,
-            (string) $datos['fecha_inicio'],
-            (string) $datos['fecha_fin'],
-            $jornada,
-            $diasSolicitados,
-            $horasSolicitadas,
-            $datos['hora_desde'] ?? null,
-            $datos['hora_hasta'] ?? null,
-            ! empty($fechasSeleccionadas) ? $fechasSeleccionadas : null
-        );
+        return DB::transaction(function () use ($datos, $userId, $anio, $mes, $tipoSaldo, $esSinGoce, $diasSolicitados, $horasSolicitadas, $cantidadADescontar, $unidad, $jornada, $fechasSeleccionadas) {
+            // 0. Validar solapamientos dentro de la transacción para evitar condiciones de carrera
+            $this->solapamientoValidator->validar(
+                $userId,
+                $datos['rut_solicitante'] ?? null,
+                (string) $datos['fecha_inicio'],
+                (string) $datos['fecha_fin'],
+                $jornada,
+                $diasSolicitados,
+                $horasSolicitadas,
+                $datos['hora_desde'] ?? null,
+                $datos['hora_hasta'] ?? null,
+                ! empty($fechasSeleccionadas) ? $fechasSeleccionadas : null
+            );
 
-        return DB::transaction(function () use ($datos, $userId, $anio, $mes, $tipoSaldo, $esSinGoce, $diasSolicitados, $horasSolicitadas, $cantidadADescontar, $unidad) {
             // 1. Validar topes de Permiso Sin Goce de Remuneraciones (30 días/mes, 90 días/año)
             if ($esSinGoce) {
                 $usoSinGoce = self::calcularUsoSinGoce($userId, $anio, $mes);
@@ -213,13 +222,13 @@ class PermisoService
                 }
             }
 
-            // 2. Validar estrictamente existencia de saldo y cupo disponible si el permiso requiere saldo
+            // 2. Validar estrictamente existencia de saldo y cupo disponible si el permiso requiere saldo (con bloqueo de fila)
             if ($tipoSaldo !== null) {
-                $saldo = $this->buscarSaldoUsuario($userId, $anio, $tipoSaldo);
+                $saldo = $this->buscarSaldoUsuario($userId, $anio, $tipoSaldo, true);
 
                 // Automatización 1 de enero: Días administrativos siempre disponibles con 6 días por defecto
                 if (! $saldo && $tipoSaldo === PermisoSaldo::TIPO_ADMINISTRATIVO) {
-                    $saldo = PermisoSaldo::obtenerOCrear($userId, $anio, PermisoSaldo::TIPO_ADMINISTRATIVO, 6.0);
+                    $saldo = PermisoSaldo::obtenerOCrear($userId, $anio, PermisoSaldo::TIPO_ADMINISTRATIVO, 6.0, true);
                 }
 
                 if (! $saldo) {
@@ -365,7 +374,7 @@ class PermisoService
                     'fechas_seleccionadas' => $solicitud->fechas_seleccionadas,
                     'visador_inicial_id' => $primeraFirma?->insamu_visador_id,
                     'total_visadores' => $tieneCircuitoExplicito ? count($visadoresCircuit) : 1,
-                    'token_correo' => $primeraFirma?->token_correo,
+                    'token_generado' => ! empty($primeraFirma?->token_correo),
                     'tiene_adjunto' => ! empty($solicitud->archivo_adjunto_url),
                 ]
             );
@@ -417,12 +426,14 @@ class PermisoService
                     ->where('token_correo', $datos['token_correo'])
                     ->orderBy('orden', 'asc')
                     ->orderBy('id', 'asc')
+                    ->lockForUpdate()
                     ->first();
 
                 if ($firma) {
                     $etapaActivaToken = PermisoTrazabilidadFirma::query()
                         ->where('permiso_id', $firma->permiso_id)
                         ->where('estado_firma', 'pendiente')
+                        ->lockForUpdate()
                         ->get()
                         ->map(fn (PermisoTrazabilidadFirma $f) => self::resolverEtapaRol($f->rol_firma))
                         ->min();
@@ -444,6 +455,7 @@ class PermisoService
                     ->where('estado_firma', 'pendiente')
                     ->orderBy('orden', 'asc')
                     ->orderBy('id', 'asc')
+                    ->lockForUpdate()
                     ->get();
 
                 if ($pendientes->isNotEmpty()) {
@@ -500,7 +512,10 @@ class PermisoService
                 $firma->insamu_visador_id = trim((string) $datos['insamu_visador_id']);
             }
 
-            $solicitud = $firma->solicitud;
+            $solicitud = PermisoSolicitud::query()
+                ->whereKey($firma->permiso_id)
+                ->lockForUpdate()
+                ->firstOrFail();
 
             $solicitanteIdLower = strtolower(trim((string) $solicitud->insamu_user_id));
             $solicitanteRutClean = strtolower(preg_replace('/[^0-9kK]/', '', (string) $solicitud->rut_solicitante));
@@ -538,46 +553,25 @@ class PermisoService
                 $firma->registrarAprobacion($datosVisador);
 
                 $visadores = is_array($solicitud->visadores) ? $solicitud->visadores : [];
-                if (! empty($visadores)) {
-                    $actualizadoEnArray = false;
-                    foreach ($visadores as &$v) {
-                        $coincideOrden = isset($v['orden']) && (int) $v['orden'] === (int) $firma->orden;
-                        $coincideEmail = ! empty($v['email']) && strtolower(trim((string) $v['email'])) === strtolower(trim((string) $firma->insamu_visador_id));
-                        $coincideRol = ! empty($v['rol']) && $v['rol'] === $firma->rol_firma;
-
-                        if (empty($v['firmado']) && ($coincideOrden || $coincideEmail || $coincideRol)) {
-                            $v['firmado'] = true;
-                            $v['fecha_firma'] = ($firma->fecha_accion ?? now())->toIso8601String();
-                            $v['firmado_por_nombre'] = $firma->nombre_visador;
-                            $v['firmado_por_email'] = $firma->insamu_visador_id;
-                            $v['firmado_por_rut'] = $firma->rut_visador;
-                            $v['es_subrogante'] = (bool) $firma->es_subrogante;
-                            if (! empty($firma->observaciones)) {
-                                $v['observaciones'] = $firma->observaciones;
-                            }
-                            $actualizadoEnArray = true;
-                            break;
-                        }
-                    }
-                    unset($v);
-
-                    if (! $actualizadoEnArray) {
-                        foreach ($visadores as &$v) {
-                            if (empty($v['firmado'])) {
-                                $v['firmado'] = true;
-                                $v['fecha_firma'] = ($firma->fecha_accion ?? now())->toIso8601String();
-                                $v['firmado_por_nombre'] = $firma->nombre_visador;
-                                $v['firmado_por_email'] = $firma->insamu_visador_id;
-                                $v['firmado_por_rut'] = $firma->rut_visador;
-                                $v['es_subrogante'] = (bool) $firma->es_subrogante;
-                                break;
-                            }
-                        }
-                        unset($v);
-                    }
-
-                    $solicitud->visadores = $visadores;
+                $cambiosPaso = [
+                    'firmado' => true,
+                    'fecha_firma' => ($firma->fecha_accion ?? now())->toIso8601String(),
+                    'firmado_por_nombre' => $firma->nombre_visador,
+                    'firmado_por_email' => $firma->insamu_visador_id,
+                    'firmado_por_rut' => $firma->rut_visador,
+                    'es_subrogante' => (bool) $firma->es_subrogante,
+                ];
+                if (! empty($firma->observaciones)) {
+                    $cambiosPaso['observaciones'] = $firma->observaciones;
                 }
+
+                $this->actualizarPasoEnVisadores(
+                    $solicitud,
+                    (int) $firma->orden,
+                    $firma->insamu_visador_id,
+                    $firma->rol_firma,
+                    $cambiosPaso
+                );
 
                 // Verificar si quedan más firmas pendientes en el circuito
                 $firmasPendientesRestantes = PermisoTrazabilidadFirma::query()
@@ -650,7 +644,7 @@ class PermisoService
 
                 $tipoSaldo = $solicitud->tipo_saldo;
                 if ($tipoSaldo !== null) {
-                    $saldo = $this->buscarSaldoUsuario($solicitud->insamu_user_id, $solicitud->anio_imputacion, $tipoSaldo);
+                    $saldo = $this->buscarSaldoUsuario($solicitud->insamu_user_id, $solicitud->anio_imputacion, $tipoSaldo, true);
                     $saldo?->restituirCantidad($solicitud->cantidad_solicitada);
                 }
 
@@ -680,11 +674,16 @@ class PermisoService
      */
     public function subrogarVisador(PermisoSolicitud $solicitud, array $datos): array
     {
-        if (! $solicitud->esPendiente()) {
-            throw new Exception("Solo se puede asignar subrogante mientras la solicitud esté en estado pendiente ('{$solicitud->estado}').");
-        }
-
         return DB::transaction(function () use ($solicitud, $datos) {
+            $solicitud = PermisoSolicitud::query()
+                ->whereKey($solicitud->id)
+                ->lockForUpdate()
+                ->firstOrFail();
+
+            if (! $solicitud->esPendiente()) {
+                throw new Exception("Solo se puede asignar subrogante mientras la solicitud esté en estado pendiente ('{$solicitud->estado}').");
+            }
+
             $targetEmail = strtolower(trim((string) ($datos['target_visador_email'] ?? '')));
             $targetRol = trim((string) ($datos['target_rol'] ?? ''));
             $targetOrden = isset($datos['target_orden']) ? (int) $datos['target_orden'] : null;
@@ -698,14 +697,20 @@ class PermisoService
             } elseif ($targetRol !== '') {
                 $query->where('rol_firma', $targetRol);
             } elseif ($targetEmail !== '') {
-                $query->whereRaw('LOWER(insamu_visador_id) = ?', [$targetEmail]);
+                $query->where('insamu_visador_id', $targetEmail);
             }
 
             /** @var PermisoTrazabilidadFirma|null $firmaPendiente */
-            $firmaPendiente = $query->orderBy('orden', 'asc')->orderBy('id', 'asc')->first();
+            $firmaPendiente = $query->orderBy('orden', 'asc')->orderBy('id', 'asc')->lockForUpdate()->first();
 
             if (! $firmaPendiente) {
-                $firmaPendiente = $solicitud->firmaPendiente;
+                $firmaPendiente = PermisoTrazabilidadFirma::query()
+                    ->where('permiso_id', $solicitud->id)
+                    ->where('estado_firma', 'pendiente')
+                    ->orderBy('orden', 'asc')
+                    ->orderBy('id', 'asc')
+                    ->lockForUpdate()
+                    ->first();
             }
 
             if (! $firmaPendiente) {
@@ -725,16 +730,11 @@ class PermisoService
             $solicitanteIdLower = strtolower(trim((string) $solicitud->insamu_user_id));
             $solicitanteRutClean = strtolower(preg_replace('/[^0-9kK]/', '', (string) $solicitud->rut_solicitante));
 
-            if (! empty($datos['insamu_user_id'])) {
-                $editorIdLower = strtolower(trim((string) $datos['insamu_user_id']));
-                $editorRutClean = strtolower(preg_replace('/[^0-9kK]/', '', (string) ($datos['insamu_user_rut'] ?? $datos['insamu_user_id'])));
-                $esOwner = ($editorIdLower !== '' && $editorIdLower === $solicitanteIdLower)
-                    || ($editorRutClean !== '' && $solicitanteRutClean !== '' && $editorRutClean === $solicitanteRutClean);
-
-                if (! $esOwner) {
-                    throw new Exception('Solo el funcionario creador de la solicitud tiene autorización para modificar los visadores.');
-                }
-            }
+            $this->validarPropietario(
+                $solicitud,
+                $datos,
+                'Solo el funcionario creador de la solicitud tiene autorización para modificar los visadores.'
+            );
 
             if (
                 ($nuevoVisadorLower !== '' && $solicitanteIdLower !== '' && $nuevoVisadorLower === $solicitanteIdLower)
@@ -749,7 +749,7 @@ class PermisoService
                 ->where('id', '!=', $firmaPendiente->id)
                 ->where('orden', '!=', $ordenPaso)
                 ->where(function ($q) use ($nuevoVisadorLower, $nuevoRutClean) {
-                    $q->whereRaw('LOWER(insamu_visador_id) = ?', [$nuevoVisadorLower]);
+                    $q->where('insamu_visador_id', $nuevoVisadorLower);
                     if ($nuevoRutClean !== '') {
                         $q->orWhereRaw("REPLACE(REPLACE(LOWER(rut_visador), '.', ''), '-', '') = ?", [$nuevoRutClean]);
                     }
@@ -782,41 +782,19 @@ class PermisoService
             ]);
 
             // Sincronizar el array visadores en la solicitud para mantener coherencia total
-            $visadores = is_array($solicitud->visadores) ? $solicitud->visadores : [];
-            if (! empty($visadores)) {
-                $actualizado = false;
-                foreach ($visadores as &$v) {
-                    $coincideOrden = isset($v['orden']) && (int) $v['orden'] === $ordenPaso;
-                    $coincideRol = ! empty($v['rol']) && $v['rol'] === $rol;
-                    $coincideEmail = ! empty($v['email']) && strtolower(trim((string) $v['email'])) === strtolower(trim((string) $visadorOriginalId));
+            $cambiosSubrogancia = [
+                'email' => $nuevoVisadorEmail,
+                'cargo' => $cargo,
+                'es_subrogante' => $esSubrogante,
+            ];
+            if (array_key_exists('nuevo_nombre_visador', $datos) && $datos['nuevo_nombre_visador'] !== null) {
+                $cambiosSubrogancia['nombre'] = $datos['nuevo_nombre_visador'];
+            }
+            if (array_key_exists('nuevo_rut_visador', $datos) && $datos['nuevo_rut_visador'] !== null) {
+                $cambiosSubrogancia['rut'] = $datos['nuevo_rut_visador'];
+            }
 
-                    if (empty($v['firmado']) && ($coincideOrden || $coincideRol || $coincideEmail)) {
-                        $v['email'] = $nuevoVisadorEmail;
-                        $v['nombre'] = $datos['nuevo_nombre_visador'] ?? $v['nombre'] ?? '';
-                        $v['rut'] = $datos['nuevo_rut_visador'] ?? $v['rut'] ?? '';
-                        $v['cargo'] = $cargo;
-                        $v['es_subrogante'] = $esSubrogante;
-                        $actualizado = true;
-                        break;
-                    }
-                }
-                unset($v);
-
-                if (! $actualizado) {
-                    foreach ($visadores as &$v) {
-                        if (empty($v['firmado'])) {
-                            $v['email'] = $nuevoVisadorEmail;
-                            $v['nombre'] = $datos['nuevo_nombre_visador'] ?? $v['nombre'] ?? '';
-                            $v['rut'] = $datos['nuevo_rut_visador'] ?? $v['rut'] ?? '';
-                            $v['cargo'] = $cargo;
-                            $v['es_subrogante'] = $esSubrogante;
-                            break;
-                        }
-                    }
-                    unset($v);
-                }
-
-                $solicitud->visadores = $visadores;
+            if ($this->actualizarPasoEnVisadores($solicitud, $ordenPaso, $visadorOriginalId, $rol, $cambiosSubrogancia)) {
                 $solicitud->save();
             }
 
@@ -832,7 +810,7 @@ class PermisoService
                     'nuevo_visador_subrogante_id' => $nuevaFirma->insamu_visador_id,
                     'es_subrogante' => $esSubrogante,
                     'token_anterior_invalidado' => ! empty($tokenOriginal),
-                    'nuevo_token_generado' => $nuevoToken,
+                    'nuevo_token_generado' => true,
                     'rol_firma' => $rol,
                 ]
             );
@@ -851,29 +829,26 @@ class PermisoService
      */
     public function solicitarAnulacion(PermisoSolicitud $solicitud, array $datos = []): PermisoSolicitud
     {
-        if (in_array($solicitud->estado, [
-            PermisoSolicitud::ESTADO_ANULADO,
-            PermisoSolicitud::ESTADO_RECHAZADO,
-            PermisoSolicitud::ESTADO_PENDIENTE_ANULACION,
-        ], true)) {
-            throw new Exception("La solicitud no puede ser enviada a anulación desde el estado '{$solicitud->estado}'.");
-        }
-
-        if (! empty($datos['insamu_user_id'])) {
-            $editorIdLower = strtolower(trim((string) $datos['insamu_user_id']));
-            $solicitanteIdLower = strtolower(trim((string) $solicitud->insamu_user_id));
-            $editorRutClean = strtolower(preg_replace('/[^0-9kK]/', '', (string) ($datos['insamu_user_rut'] ?? $datos['insamu_user_id'])));
-            $solicitanteRutClean = strtolower(preg_replace('/[^0-9kK]/', '', (string) $solicitud->rut_solicitante));
-
-            $esOwner = ($editorIdLower !== '' && $editorIdLower === $solicitanteIdLower)
-                || ($editorRutClean !== '' && $solicitanteRutClean !== '' && $editorRutClean === $solicitanteRutClean);
-
-            if (! $esOwner) {
-                throw new Exception('Solo el funcionario solicitante puede solicitar la anulación de esta solicitud.');
-            }
-        }
-
         return DB::transaction(function () use ($solicitud, $datos) {
+            $solicitud = PermisoSolicitud::query()
+                ->whereKey($solicitud->id)
+                ->lockForUpdate()
+                ->firstOrFail();
+
+            if (in_array($solicitud->estado, [
+                PermisoSolicitud::ESTADO_ANULADO,
+                PermisoSolicitud::ESTADO_RECHAZADO,
+                PermisoSolicitud::ESTADO_PENDIENTE_ANULACION,
+            ], true)) {
+                throw new Exception("La solicitud no puede ser enviada a anulación desde el estado '{$solicitud->estado}'.");
+            }
+
+            $this->validarPropietario(
+                $solicitud,
+                $datos,
+                'Solo el funcionario solicitante puede solicitar la anulación de esta solicitud.'
+            );
+
             $solicitud->estado_previo_anulacion = $solicitud->estado;
             $solicitud->estado = PermisoSolicitud::ESTADO_PENDIENTE_ANULACION;
             if (! empty($datos['motivo'])) {
@@ -903,32 +878,30 @@ class PermisoService
      */
     public function anularDirecto(PermisoSolicitud $solicitud, array $datos = []): PermisoSolicitud
     {
-        if (in_array($solicitud->estado, [
-            PermisoSolicitud::ESTADO_ANULADO,
-            PermisoSolicitud::ESTADO_RECHAZADO,
-        ], true)) {
-            throw new Exception("La solicitud ya se encuentra en estado '{$solicitud->estado}'.");
-        }
-
-        if ($solicitud->estado === PermisoSolicitud::ESTADO_DECRETADO || ! empty($solicitud->decreto_numero)) {
-            throw new Exception('El documento ya se encuentra decretado. Debe solicitar autorización formal a Recursos Humanos para anularlo.');
-        }
-
-        if (! empty($datos['insamu_user_id'])) {
-            $editorIdLower = strtolower(trim((string) $datos['insamu_user_id']));
-            $solicitanteIdLower = strtolower(trim((string) $solicitud->insamu_user_id));
-            $editorRutClean = strtolower(preg_replace('/[^0-9kK]/', '', (string) ($datos['insamu_user_rut'] ?? $datos['insamu_user_id'])));
-            $solicitanteRutClean = strtolower(preg_replace('/[^0-9kK]/', '', (string) $solicitud->rut_solicitante));
-
-            $esOwner = ($editorIdLower !== '' && $editorIdLower === $solicitanteIdLower)
-                || ($editorRutClean !== '' && $solicitanteRutClean !== '' && $editorRutClean === $solicitanteRutClean);
-
-            if (! $esOwner) {
-                throw new Exception('Solo el funcionario solicitante puede anular esta solicitud.');
-            }
-        }
-
         return DB::transaction(function () use ($solicitud, $datos) {
+            $solicitud = PermisoSolicitud::query()
+                ->whereKey($solicitud->id)
+                ->lockForUpdate()
+                ->firstOrFail();
+
+            if (in_array($solicitud->estado, [
+                PermisoSolicitud::ESTADO_ANULADO,
+                PermisoSolicitud::ESTADO_RECHAZADO,
+                PermisoSolicitud::ESTADO_PENDIENTE_ANULACION,
+            ], true)) {
+                throw new Exception("La solicitud ya se encuentra en estado '{$solicitud->estado}' y no admite anulación directa.");
+            }
+
+            if ($solicitud->estado === PermisoSolicitud::ESTADO_DECRETADO || ! empty($solicitud->decreto_numero)) {
+                throw new Exception('El documento ya se encuentra decretado. Debe solicitar autorización formal a Recursos Humanos para anularlo.');
+            }
+
+            $this->validarPropietario(
+                $solicitud,
+                $datos,
+                'Solo el funcionario solicitante puede anular esta solicitud.'
+            );
+
             $solicitud->estado_previo_anulacion = $solicitud->estado;
             $solicitud->estado = PermisoSolicitud::ESTADO_ANULADO;
             if (! empty($datos['motivo'])) {
@@ -938,10 +911,10 @@ class PermisoService
             $solicitud->anulado_en = now();
             $solicitud->save();
 
-            // Restituir saldo inmediatamente
+            // Restituir saldo inmediatamente (con bloqueo de fila)
             $tipoSaldo = $solicitud->tipo_saldo;
             if ($tipoSaldo !== null) {
-                $saldo = $this->buscarSaldoUsuario($solicitud->insamu_user_id, $solicitud->anio_imputacion, $tipoSaldo);
+                $saldo = $this->buscarSaldoUsuario($solicitud->insamu_user_id, $solicitud->anio_imputacion, $tipoSaldo, true);
                 $saldo?->restituirCantidad($solicitud->cantidad_solicitada);
             }
 
@@ -973,11 +946,16 @@ class PermisoService
      */
     public function aprobarAnulacion(PermisoSolicitud $solicitud, array $datos = []): PermisoSolicitud
     {
-        if ($solicitud->estado !== PermisoSolicitud::ESTADO_PENDIENTE_ANULACION) {
-            throw new Exception("Solo se pueden aprobar anulaciones de solicitudes en estado 'pendiente_anulacion'. Estado actual: '{$solicitud->estado}'.");
-        }
-
         return DB::transaction(function () use ($solicitud, $datos) {
+            $solicitud = PermisoSolicitud::query()
+                ->whereKey($solicitud->id)
+                ->lockForUpdate()
+                ->firstOrFail();
+
+            if ($solicitud->estado !== PermisoSolicitud::ESTADO_PENDIENTE_ANULACION) {
+                throw new Exception("Solo se pueden aprobar anulaciones de solicitudes en estado 'pendiente_anulacion'. Estado actual: '{$solicitud->estado}'.");
+            }
+
             $solicitud->estado = PermisoSolicitud::ESTADO_ANULADO;
             $solicitud->anulado_en = now();
             $solicitud->anulado_por = $datos['insamu_rrhh_user_id'] ?? 'RRHH';
@@ -986,11 +964,11 @@ class PermisoService
             }
             $solicitud->save();
 
-            // Restituir el saldo al usuario (si el permiso descuenta saldo)
+            // Restituir el saldo al usuario (si el permiso descuenta saldo, con bloqueo de fila)
             $tipoSaldo = $solicitud->tipo_saldo;
             $saldo = null;
             if ($tipoSaldo !== null) {
-                $saldo = $this->buscarSaldoUsuario($solicitud->insamu_user_id, $solicitud->anio_imputacion, $tipoSaldo);
+                $saldo = $this->buscarSaldoUsuario($solicitud->insamu_user_id, $solicitud->anio_imputacion, $tipoSaldo, true);
                 $saldo?->restituirCantidad($solicitud->cantidad_solicitada);
             }
 
@@ -1016,11 +994,16 @@ class PermisoService
      */
     public function rechazarAnulacion(PermisoSolicitud $solicitud, array $datos = []): PermisoSolicitud
     {
-        if ($solicitud->estado !== PermisoSolicitud::ESTADO_PENDIENTE_ANULACION) {
-            throw new Exception("Solo se pueden rechazar anulaciones de solicitudes en estado 'pendiente_anulacion'. Estado actual: '{$solicitud->estado}'.");
-        }
-
         return DB::transaction(function () use ($solicitud, $datos) {
+            $solicitud = PermisoSolicitud::query()
+                ->whereKey($solicitud->id)
+                ->lockForUpdate()
+                ->firstOrFail();
+
+            if ($solicitud->estado !== PermisoSolicitud::ESTADO_PENDIENTE_ANULACION) {
+                throw new Exception("Solo se pueden rechazar anulaciones de solicitudes en estado 'pendiente_anulacion'. Estado actual: '{$solicitud->estado}'.");
+            }
+
             $estadoPrevio = $solicitud->estado_previo_anulacion ?? PermisoSolicitud::ESTADO_DECRETADO;
             $solicitud->estado = $estadoPrevio;
             $solicitud->anulacion_rechazada_en = now();
@@ -1047,17 +1030,22 @@ class PermisoService
      */
     public function decretar(PermisoSolicitud $solicitud, array $datos): PermisoSolicitud
     {
-        if (in_array($solicitud->estado, [
-            PermisoSolicitud::ESTADO_ANULADO,
-            PermisoSolicitud::ESTADO_RECHAZADO,
-            PermisoSolicitud::ESTADO_PENDIENTE_ANULACION,
-            PermisoSolicitud::ESTADO_PENDIENTE_VISATURA,
-            PermisoSolicitud::ESTADO_PENDIENTE_DIRECCION,
-        ], true)) {
-            throw new Exception("No se puede decretar una solicitud en estado '{$solicitud->estado}'. Solo solicitudes firmadas o en RRHH pueden ser decretadas.");
-        }
-
         return DB::transaction(function () use ($solicitud, $datos) {
+            $solicitud = PermisoSolicitud::query()
+                ->whereKey($solicitud->id)
+                ->lockForUpdate()
+                ->firstOrFail();
+
+            if (in_array($solicitud->estado, [
+                PermisoSolicitud::ESTADO_ANULADO,
+                PermisoSolicitud::ESTADO_RECHAZADO,
+                PermisoSolicitud::ESTADO_PENDIENTE_ANULACION,
+                PermisoSolicitud::ESTADO_PENDIENTE_VISATURA,
+                PermisoSolicitud::ESTADO_PENDIENTE_DIRECCION,
+            ], true)) {
+                throw new Exception("No se puede decretar una solicitud en estado '{$solicitud->estado}'. Solo solicitudes firmadas o en RRHH pueden ser decretadas.");
+            }
+
             $solicitud->estado = PermisoSolicitud::ESTADO_DECRETADO;
             $solicitud->decreto_numero = $datos['decreto_numero'] ?? null;
             $solicitud->fecha_decreto = $datos['fecha_decreto'] ?? now()->toDateString();
@@ -1083,179 +1071,75 @@ class PermisoService
     }
 
     /**
-     * Valida que no existan solapamientos indebidos de fechas para el mismo funcionario.
-     * Reglas:
-     * 1. Si la solicitud nueva o la existente es de Día Completo (jornada Completa / días >= 1), no se permite ninguna otra solicitud en esa fecha.
-     * 2. Si ambas son parciales (ej. media jornada administrativa + compensación horaria), se permite la concurrencia.
-     * 3. Si ambas son media jornada y coinciden en el mismo turno (ej. Mañana con Mañana), se bloquea.
-     * 4. Si ambas son compensaciones de horas en la misma fecha y sus rangos horarios se cruzan, se bloquea.
+     * Valida que el usuario indicado corresponda al creador de la solicitud cuando se provee insamu_user_id.
      */
-    /**
-     * @param  array<int, string>|null  $fechasSeleccionadas
-     */
-    public function validarSolapamientoFechas(
-        string $userId,
-        ?string $rutSolicitante,
-        string $fechaInicioStr,
-        string $fechaFinStr,
-        string $jornada,
-        float $diasSolicitados,
-        ?float $horasSolicitadas,
-        ?string $horaDesde,
-        ?string $horaHasta,
-        ?array $fechasSeleccionadas = null
-    ): void {
-        $userIdLower = strtolower(trim($userId));
-        $rutClean = strtolower(preg_replace('/[^0-9kK]/', '', (string) $rutSolicitante));
-
-        $solicitudes = PermisoSolicitud::query()
-            ->where(function ($q) use ($userIdLower, $rutClean) {
-                $q->whereRaw('LOWER(insamu_user_id) = ?', [$userIdLower]);
-                if ($rutClean !== '') {
-                    $q->orWhereRaw("REPLACE(REPLACE(LOWER(rut_solicitante), '.', ''), '-', '') = ?", [$rutClean]);
-                }
-            })
-            ->whereNotIn('estado', [
-                PermisoSolicitud::ESTADO_ANULADO,
-                PermisoSolicitud::ESTADO_RECHAZADO,
-            ])
-            ->where(function ($q) use ($fechaInicioStr, $fechaFinStr) {
-                $q->where('fecha_inicio', '<=', $fechaFinStr)
-                    ->where('fecha_fin', '>=', $fechaInicioStr);
-            })
-            ->get();
-
-        if ($solicitudes->isEmpty()) {
+    protected function validarPropietario(PermisoSolicitud $solicitud, array $datos, string $mensaje): void
+    {
+        if (empty($datos['insamu_user_id'])) {
             return;
         }
 
-        $jornadaLower = strtolower(trim($jornada));
-        $esHorasNuevo = ! empty($horasSolicitadas) || $jornadaLower === 'horas';
-        $esMediaJornadaNuevo = in_array($jornadaLower, ['mañana', 'tarde'], true) || ($diasSolicitados == 0.5 && ! $esHorasNuevo);
-        $esDiaCompletoNuevo = ! $esHorasNuevo && ! $esMediaJornadaNuevo;
+        $editorIdLower = strtolower(trim((string) $datos['insamu_user_id']));
+        $solicitanteIdLower = strtolower(trim((string) $solicitud->insamu_user_id));
+        $editorRutClean = strtolower((string) preg_replace('/[^0-9kK]/', '', (string) ($datos['insamu_user_rut'] ?? $datos['insamu_user_id'])));
+        $solicitanteRutClean = strtolower((string) preg_replace('/[^0-9kK]/', '', (string) $solicitud->rut_solicitante));
 
-        $fechasNuevas = $this->expandirFechasSolicitud($fechaInicioStr, $fechaFinStr, $fechasSeleccionadas);
+        $esOwner = ($editorIdLower !== '' && $editorIdLower === $solicitanteIdLower)
+            || ($editorRutClean !== '' && $solicitanteRutClean !== '' && $editorRutClean === $solicitanteRutClean);
 
-        foreach ($solicitudes as $existente) {
-            $fechasExistentes = $this->expandirFechasSolicitud(
-                Carbon::parse($existente->fecha_inicio)->format('Y-m-d'),
-                Carbon::parse($existente->fecha_fin)->format('Y-m-d'),
-                is_array($existente->fechas_seleccionadas) ? $existente->fechas_seleccionadas : null
-            );
-
-            $coincidencias = array_values(array_intersect($fechasNuevas, $fechasExistentes));
-            if (empty($coincidencias)) {
-                continue;
-            }
-
-            $diaSolapado = Carbon::parse($coincidencias[0])->format('d/m/Y');
-
-            $jornadaExistLower = strtolower(trim((string) $existente->jornada));
-            $esHorasExistente = ! empty($existente->horas_solicitadas) || ($jornadaExistLower === 'horas');
-            $esMediaJornadaExistente = in_array($jornadaExistLower, ['mañana', 'tarde'], true)
-                || ((float) $existente->dias_solicitados == 0.5 && ! $esHorasExistente);
-            $esDiaCompletoExistente = ! $esHorasExistente && ! $esMediaJornadaExistente;
-
-            // Regla 1: Si la nueva solicitud es día completo
-            if ($esDiaCompletoNuevo) {
-                throw ValidationException::withMessages([
-                    'fecha_inicio' => [
-                        "No es posible solicitar un permiso de jornada completa para el {$diaSolapado}: ya cuenta con una solicitud activa ({$existente->tipo_permiso}, Solicitud #{$existente->id}) para esa misma fecha.",
-                    ],
-                ]);
-            }
-
-            // Regla 2: Si la solicitud existente es día completo
-            if ($esDiaCompletoExistente) {
-                throw ValidationException::withMessages([
-                    'fecha_inicio' => [
-                        "No es posible ingresar la solicitud: ya cuenta con un permiso de jornada completa ({$existente->tipo_permiso}, Solicitud #{$existente->id}) para el {$diaSolapado}.",
-                    ],
-                ]);
-            }
-
-            // Regla 3: Si ambas son media jornada y comparten turno (mañana con mañana, o tarde con tarde)
-            if ($esMediaJornadaNuevo && $esMediaJornadaExistente) {
-                if ($jornadaLower === $jornadaExistLower || empty($jornadaExistLower)) {
-                    $turnoTexto = $jornadaLower === 'mañana' ? 'la mañana' : ($jornadaLower === 'tarde' ? 'la tarde' : 'media jornada');
-                    throw ValidationException::withMessages([
-                        'jornada' => [
-                            "Ya registra una solicitud activa de media jornada en {$turnoTexto} ({$existente->tipo_permiso}, Solicitud #{$existente->id}) para el {$diaSolapado}.",
-                        ],
-                    ]);
-                }
-            }
-
-            // Regla 4: Si ambas son compensación horaria en la misma fecha y se cruzan en horario
-            if ($esHorasNuevo && $esHorasExistente) {
-                if ($horaDesde && $horaHasta && $existente->hora_desde && $existente->hora_hasta) {
-                    $hDesdeNueva = substr($horaDesde, 0, 5);
-                    $hHastaNueva = substr($horaHasta, 0, 5);
-                    $hDesdeExist = substr($existente->hora_desde, 0, 5);
-                    $hHastaExist = substr($existente->hora_hasta, 0, 5);
-
-                    if ($hDesdeNueva < $hHastaExist && $hHastaNueva > $hDesdeExist) {
-                        throw ValidationException::withMessages([
-                            'hora_desde' => [
-                                "El horario solicitado ({$hDesdeNueva} a {$hHastaNueva}) se solapa con otro permiso de compensación horaria activo (#{$existente->id}: {$hDesdeExist} a {$hHastaExist}) para el {$diaSolapado}.",
-                            ],
-                        ]);
-                    }
-                }
-            }
+        if (! $esOwner) {
+            throw new Exception($mensaje);
         }
     }
 
     /**
-     * @return array<int, string>
+     * Sincroniza un paso pendiente dentro del arreglo JSON `visadores` de la solicitud.
+     *
+     * @param  array<string, mixed>  $cambios
      */
-    protected function normalizarFechasSeleccionadas(mixed $raw): array
-    {
-        if (is_string($raw)) {
-            $decoded = json_decode($raw, true);
-            $raw = is_array($decoded) ? $decoded : [];
-        }
-        if (! is_array($raw)) {
-            return [];
+    protected function actualizarPasoEnVisadores(
+        PermisoSolicitud $solicitud,
+        int $orden,
+        ?string $emailReferencia,
+        ?string $rol,
+        array $cambios
+    ): bool {
+        $visadores = is_array($solicitud->visadores) ? $solicitud->visadores : [];
+        if (empty($visadores)) {
+            return false;
         }
 
-        $dates = [];
-        foreach ($raw as $item) {
-            $str = trim((string) $item);
-            if ($str !== '' && preg_match('/^\d{4}-\d{2}-\d{2}$/', $str)) {
-                $dates[] = $str;
+        $emailNorm = strtolower(trim((string) $emailReferencia));
+        $actualizado = false;
+
+        foreach ($visadores as &$v) {
+            $coincideOrden = isset($v['orden']) && (int) $v['orden'] === $orden;
+            $coincideEmail = $emailNorm !== '' && ! empty($v['email']) && strtolower(trim((string) $v['email'])) === $emailNorm;
+            $coincideRol = ! empty($rol) && ! empty($v['rol']) && $v['rol'] === $rol;
+
+            if (empty($v['firmado']) && ($coincideOrden || $coincideEmail || $coincideRol)) {
+                $v = array_merge($v, $cambios);
+                $actualizado = true;
+                break;
             }
         }
-        $dates = array_values(array_unique($dates));
-        sort($dates);
+        unset($v);
 
-        return $dates;
-    }
-
-    /**
-     * @param  array<int, string>|null  $fechasSeleccionadas
-     * @return array<int, string>
-     */
-    protected function expandirFechasSolicitud(string $fechaInicioStr, string $fechaFinStr, ?array $fechasSeleccionadas = null): array
-    {
-        $normalizadas = $this->normalizarFechasSeleccionadas($fechasSeleccionadas);
-        if (! empty($normalizadas)) {
-            return $normalizadas;
+        if (! $actualizado) {
+            foreach ($visadores as &$v) {
+                if (empty($v['firmado'])) {
+                    $v = array_merge($v, $cambios);
+                    $actualizado = true;
+                    break;
+                }
+            }
+            unset($v);
         }
 
-        $inicio = Carbon::parse($fechaInicioStr)->startOfDay();
-        $fin = Carbon::parse($fechaFinStr)->startOfDay();
-        if ($fin->lessThan($inicio)) {
-            return [$inicio->format('Y-m-d')];
+        if ($actualizado) {
+            $solicitud->visadores = $visadores;
         }
 
-        $dates = [];
-        $cursor = $inicio->copy();
-        for ($i = 0; $i < 366 && $cursor->lessThanOrEqualTo($fin); $i++) {
-            $dates[] = $cursor->format('Y-m-d');
-            $cursor->addDay();
-        }
-
-        return $dates;
+        return $actualizado;
     }
 }

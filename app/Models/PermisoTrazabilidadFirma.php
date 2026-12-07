@@ -2,6 +2,7 @@
 
 namespace App\Models;
 
+use Illuminate\Database\Eloquent\Casts\Attribute;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
@@ -35,6 +36,13 @@ class PermisoTrazabilidadFirma extends Model
         'fecha_accion' => 'datetime',
     ];
 
+    protected function insamuVisadorId(): Attribute
+    {
+        return Attribute::make(
+            set: fn (mixed $value): string => strtolower(trim((string) $value)),
+        );
+    }
+
     public function solicitud(): BelongsTo
     {
         return $this->belongsTo(PermisoSolicitud::class, 'permiso_id');
@@ -46,15 +54,6 @@ class PermisoTrazabilidadFirma extends Model
     public static function generarToken(): string
     {
         return hash('sha256', Str::random(40).microtime(true));
-    }
-
-    /**
-     * Invalida el token para que no pueda volver a ser utilizado.
-     */
-    public function invalidarToken(): void
-    {
-        $this->token_correo = null;
-        $this->save();
     }
 
     /**

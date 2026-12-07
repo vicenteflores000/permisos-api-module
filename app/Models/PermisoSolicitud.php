@@ -3,6 +3,7 @@
 namespace App\Models;
 
 use Carbon\Carbon;
+use Illuminate\Database\Eloquent\Casts\Attribute;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\HasMany;
@@ -78,6 +79,13 @@ class PermisoSolicitud extends Model
         'url_descarga_adjunto',
     ];
 
+    protected function insamuUserId(): Attribute
+    {
+        return Attribute::make(
+            set: fn (mixed $value): string => strtolower(trim((string) $value)),
+        );
+    }
+
     public function getUrlDescargaAdjuntoAttribute(): ?string
     {
         if (empty($this->archivo_adjunto_url)) {
@@ -85,11 +93,6 @@ class PermisoSolicitud extends Model
         }
 
         return url("/api/permisos/{$this->id}/adjunto");
-    }
-
-    public function tieneAdjunto(): bool
-    {
-        return ! empty($this->archivo_adjunto_url);
     }
 
     public function firmas(): HasMany

@@ -11,22 +11,18 @@ class PdfService
     /**
      * Generar el PDF inalterable del permiso administrativo con código QR incrustado.
      */
-    public function generarPdf(PermisoSolicitud $solicitud, ?string $validationUrl = null, ?string $qrDataUri = null): \Barryvdh\DomPDF\PDF
+    public function generarPdf(PermisoSolicitud $solicitud): \Barryvdh\DomPDF\PDF
     {
         $solicitud->load(['firmasAprobadas']);
 
-        if (empty($validationUrl)) {
-            $insamuUrl = rtrim((string) (config('services.insamu.url') ?: env('INSAMU_URL') ?: env('INSAMU_BASE_URL') ?: 'https://insamu.mdonihue.cl'), '/');
-            $validationUrl = "{$insamuUrl}/permisos/validar/{$solicitud->id}";
-        }
+        $insamuUrl = rtrim((string) config('insamu.url', 'https://insamu.mdonihue.cl'), '/');
+        $validationUrl = "{$insamuUrl}/permisos/validar/{$solicitud->id}";
 
-        if (empty($qrDataUri)) {
-            try {
-                $qrDataUri = QrCodeService::dataUri($validationUrl, 100, 'M', 2);
-            } catch (\Throwable $e) {
-                Log::warning('No se pudo generar QR para PDF: '.$e->getMessage());
-                $qrDataUri = null;
-            }
+        try {
+            $qrDataUri = QrCodeService::dataUri($validationUrl, 100, 'M', 2);
+        } catch (\Throwable $e) {
+            Log::warning('No se pudo generar QR para PDF: '.$e->getMessage());
+            $qrDataUri = null;
         }
 
         $pdf = Pdf::loadView('pdf.permiso', [

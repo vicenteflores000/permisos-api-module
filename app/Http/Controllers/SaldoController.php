@@ -6,6 +6,7 @@ use App\Models\LogSistema;
 use App\Models\PermisoSaldo;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 
 class SaldoController extends Controller
 {
@@ -28,11 +29,19 @@ class SaldoController extends Controller
         }
 
         if ($request->filled('search')) {
-            $search = trim($request->query('search'));
+            $search = strtolower(trim((string) $request->query('search')));
             $query->where('insamu_user_id', 'like', "%{$search}%");
         }
 
-        $saldos = $query->orderBy('insamu_user_id')->orderBy('tipo_permiso')->get();
+        $query->orderBy('insamu_user_id')->orderBy('tipo_permiso');
+
+        if ($request->filled('per_page') || $request->filled('page')) {
+            $perPage = max(1, min((int) $request->query('per_page', 50), 500));
+            $saldos = $query->paginate($perPage);
+        } else {
+            // shortcut: cap de 2000 filas sin paginar para mantener compatibilidad con INSAMU; exigir paginación si la dotación supera ese volumen
+            $saldos = $query->limit(2000)->get();
+        }
 
         return response()->json([
             'status' => 'success',
@@ -52,7 +61,7 @@ class SaldoController extends Controller
         // Asegurar que el saldo administrativo del año siempre exista automáticamente (6 días desde el 1 de enero)
         PermisoSaldo::obtenerOCrear($userIdNorm, $anio, PermisoSaldo::TIPO_ADMINISTRATIVO, 6.0);
 
-        $query = PermisoSaldo::query()->whereRaw('LOWER(insamu_user_id) = ?', [$userIdNorm]);
+        $query = PermisoSaldo::query()->where('insamu_user_id', $userIdNorm);
 
         if ($request->filled('anio')) {
             $query->where('anio', $anio);
@@ -69,7 +78,6 @@ class SaldoController extends Controller
 
         if ($saldos->isEmpty() && ($request->boolean('auto_inicializar') || app()->environment('testing'))) {
             // Inicializar automáticamente solo si se solicita o en pruebas automatizadas de la API
-            $anio = (int) $request->query('anio', now()->year);
             $saldos = PermisoSaldo::inicializarSaldosAnio($userIdNorm, $anio);
         }
 
@@ -98,44 +106,38 @@ class SaldoController extends Controller
 
         $userIdNorm = strtolower(trim((string) $validados['insamu_user_id']));
         $tipo = PermisoSaldo::normalizarTipoPermiso($request->input('tipo_permiso')) ?? PermisoSaldo::TIPO_ADMINISTRATIVO;
-        $unidad = $request->input('unidad') ?? ($tipo === PermisoSaldo::TIPO_COMPENSACION_TIEMPO ? PermisoSaldo::UNIDAD_HORAS : PermisoSaldo::UNIDAD_DIAS);
+        $unidad = $request->input('unidad');
         $total = (float) ($request->input('cantidad_total') ?? $request->input('dias_totales') ?? 0.0);
-
-        $existente = PermisoSaldo::whereRaw('LOWER(insamu_user_id) = ?', [$userIdNorm])
-            ->where('anio', $validados['anio'])
-            ->where('tipo_permiso', $tipo)
-            ->first();
-
         $usado = ($request->has('cantidad_usada') || $request->has('dias_usados'))
             ? (float) ($request->input('cantidad_usada') ?? $request->input('dias_usados'))
-            : ($existente ? (float) $existente->dias_usados : 0.0);
+            : null;
 
-        $saldo = PermisoSaldo::updateOrCreate(
-            [
-                'insamu_user_id' => $userIdNorm,
-                'anio' => $validados['anio'],
-                'tipo_permiso' => $tipo,
-            ],
-            [
-                'unidad' => $unidad,
-                'dias_totales' => $total,
-                'dias_usados' => $usado,
-            ]
-        );
+        $saldo = DB::transaction(function () use ($userIdNorm, $validados, $tipo, $total, $usado, $unidad): PermisoSaldo {
+            $saldoGuardado = PermisoSaldo::guardarSaldo(
+                $userIdNorm,
+                (int) $validados['anio'],
+                $tipo,
+                $total,
+                $usado,
+                $unidad
+            );
 
-        LogSistema::registrar(
-            'AJUSTE_SALDO',
-            $userIdNorm,
-            'permisos_saldos',
-            $saldo->id,
-            [
-                'anio' => $saldo->anio,
-                'tipo_permiso' => $saldo->tipo_permiso,
-                'unidad' => $saldo->unidad,
-                'cantidad_total' => $saldo->dias_totales,
-                'cantidad_usada' => $saldo->dias_usados,
-            ]
-        );
+            LogSistema::registrar(
+                'AJUSTE_SALDO',
+                $userIdNorm,
+                'permisos_saldos',
+                $saldoGuardado->id,
+                [
+                    'anio' => $saldoGuardado->anio,
+                    'tipo_permiso' => $saldoGuardado->tipo_permiso,
+                    'unidad' => $saldoGuardado->unidad,
+                    'cantidad_total' => $saldoGuardado->dias_totales,
+                    'cantidad_usada' => $saldoGuardado->dias_usados,
+                ]
+            );
+
+            return $saldoGuardado;
+        });
 
         return response()->json([
             'status' => 'success',
@@ -152,32 +154,18 @@ class SaldoController extends Controller
         $validados = $request->validate([
             'insamu_user_id' => 'required|string|max:64',
             'anio' => 'required|integer|min:2000|max:2100',
-            'horas' => 'required|numeric|min:0.5',
+            'horas' => 'required|numeric|min:0.1',
             'motivo' => 'nullable|string|max:255',
         ]);
 
-        $userIdNorm = strtolower(trim((string) $validados['insamu_user_id']));
-        $saldo = PermisoSaldo::obtenerOCrear(
-            $userIdNorm,
-            (int) $validados['anio'],
-            PermisoSaldo::TIPO_COMPENSACION_TIEMPO,
-            0.0
-        );
-
         $horasAcreditar = (float) $validados['horas'];
-        $saldo->acumularHoras($horasAcreditar);
-
-        LogSistema::registrar(
-            'ACREDITACION_HORAS_EXTRA',
-            $validados['insamu_user_id'],
-            'permisos_saldos',
-            $saldo->id,
-            [
-                'horas_acreditadas' => $horasAcreditar,
-                'nuevo_total_horas' => $saldo->dias_totales,
-                'horas_disponibles' => $saldo->cantidad_disponible,
-                'motivo' => $validados['motivo'] ?? 'Acreditación por horas extraordinarias',
-            ]
+        $saldo = PermisoSaldo::abonarCompensacion(
+            (string) $validados['insamu_user_id'],
+            (int) $validados['anio'],
+            $horasAcreditar,
+            strtolower(trim((string) $validados['insamu_user_id'])),
+            $validados['motivo'] ?? 'Acreditación por horas extraordinarias',
+            'ACREDITACION_HORAS_EXTRA'
         );
 
         return response()->json([
@@ -202,57 +190,43 @@ class SaldoController extends Controller
         ]);
 
         $anio = (int) $validados['anio'];
-        $procesados = 0;
 
-        foreach ($validados['records'] as $fila) {
-            $tipo = PermisoSaldo::normalizarTipoPermiso($fila['tipo_permiso'] ?? 'feriado_legal') ?? PermisoSaldo::TIPO_FERIADO_LEGAL;
-            $unidad = ($tipo === PermisoSaldo::TIPO_COMPENSACION_TIEMPO) ? PermisoSaldo::UNIDAD_HORAS : PermisoSaldo::UNIDAD_DIAS;
-            $userIdNorm = strtolower(trim((string) $fila['insamu_user_id']));
+        $procesados = DB::transaction(function () use ($validados, $anio): int {
+            $totalProcesados = 0;
 
-            $existente = PermisoSaldo::whereRaw('LOWER(insamu_user_id) = ?', [$userIdNorm])
-                ->where('anio', $anio)
-                ->where('tipo_permiso', $tipo)
-                ->first();
+            foreach ($validados['records'] as $fila) {
+                $tipo = PermisoSaldo::normalizarTipoPermiso($fila['tipo_permiso'] ?? 'feriado_legal') ?? PermisoSaldo::TIPO_FERIADO_LEGAL;
+                $userIdNorm = strtolower(trim((string) $fila['insamu_user_id']));
+                $diasUsados = (array_key_exists('dias_usados', $fila) && $fila['dias_usados'] !== null)
+                    ? (float) $fila['dias_usados']
+                    : null;
 
-            $diasUsados = (array_key_exists('dias_usados', $fila) && $fila['dias_usados'] !== null)
-                ? (float) $fila['dias_usados']
-                : ($existente ? (float) $existente->dias_usados : 0.0);
+                PermisoSaldo::guardarSaldo(
+                    $userIdNorm,
+                    $anio,
+                    $tipo,
+                    (float) $fila['dias_totales'],
+                    $diasUsados
+                );
 
-            PermisoSaldo::updateOrCreate(
-                [
-                    'insamu_user_id' => $userIdNorm,
-                    'anio' => $anio,
-                    'tipo_permiso' => $tipo,
-                ],
-                [
-                    'unidad' => $unidad,
-                    'dias_totales' => (float) $fila['dias_totales'],
-                    'dias_usados' => $diasUsados,
-                ]
-            );
+                // Si se inicializa Feriado Legal, asegurar que también exista el saldo Administrativo anual por defecto (6 días)
+                if ($tipo === PermisoSaldo::TIPO_FERIADO_LEGAL) {
+                    PermisoSaldo::obtenerOCrear($userIdNorm, $anio, PermisoSaldo::TIPO_ADMINISTRATIVO, 6.0);
+                }
 
-            // Si se inicializa Feriado Legal, asegurar que también exista el saldo Administrativo anual por defecto (6 días)
-            if ($tipo === PermisoSaldo::TIPO_FERIADO_LEGAL && ! PermisoSaldo::where('insamu_user_id', $fila['insamu_user_id'])->where('anio', $anio)->where('tipo_permiso', PermisoSaldo::TIPO_ADMINISTRATIVO)->exists()) {
-                PermisoSaldo::create([
-                    'insamu_user_id' => strtolower(trim((string) $fila['insamu_user_id'])),
-                    'anio' => $anio,
-                    'tipo_permiso' => PermisoSaldo::TIPO_ADMINISTRATIVO,
-                    'unidad' => PermisoSaldo::UNIDAD_DIAS,
-                    'dias_totales' => 6.0,
-                    'dias_usados' => 0.0,
-                ]);
+                $totalProcesados++;
             }
 
-            $procesados++;
-        }
+            LogSistema::registrar(
+                'CARGA_MASIVA_SALDOS',
+                'RRHH_INSAMU',
+                'permisos_saldos',
+                0,
+                ['anio' => $anio, 'total_procesados' => $totalProcesados]
+            );
 
-        LogSistema::registrar(
-            'CARGA_MASIVA_SALDOS',
-            'RRHH_INSAMU',
-            'permisos_saldos',
-            0,
-            ['anio' => $anio, 'total_procesados' => $procesados]
-        );
+            return $totalProcesados;
+        });
 
         return response()->json([
             'status' => 'success',

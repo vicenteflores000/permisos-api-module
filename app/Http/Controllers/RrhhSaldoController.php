@@ -27,76 +27,39 @@ class RrhhSaldoController extends Controller
             'insamu_rrhh_user_id' => 'nullable|string|max:64',
         ]);
 
-        $userId = trim((string) $validados['insamu_user_id']);
-        $userIdLower = strtolower($userId);
+        $userId = strtolower(trim((string) $validados['insamu_user_id']));
         $anio = (int) $validados['anio'];
         $rrhhId = $validados['insamu_rrhh_user_id'] ?? 'RRHH_OFFICER';
 
-        $saldosActualizados = DB::transaction(function () use ($validados, $userId, $userIdLower, $anio, $rrhhId) {
+        $saldosActualizados = DB::transaction(function () use ($validados, $userId, $anio, $rrhhId): array {
             $resultados = [];
 
             // 1. Feriado Legal (Vacaciones - con variabilidad ej: 15, 20 o 25 días)
-            $existenteFeriado = PermisoSaldo::whereRaw('LOWER(insamu_user_id) = ?', [$userIdLower])
-                ->where('anio', $anio)
-                ->where('tipo_permiso', PermisoSaldo::TIPO_FERIADO_LEGAL)
-                ->first();
-
-            $saldoFeriado = PermisoSaldo::updateOrCreate(
-                [
-                    'insamu_user_id' => $existenteFeriado ? $existenteFeriado->insamu_user_id : $userId,
-                    'anio' => $anio,
-                    'tipo_permiso' => PermisoSaldo::TIPO_FERIADO_LEGAL,
-                ],
-                [
-                    'unidad' => PermisoSaldo::UNIDAD_DIAS,
-                    'dias_totales' => (float) $validados['dias_feriado_legal'],
-                    'dias_usados' => $existenteFeriado ? (float) $existenteFeriado->dias_usados : 0.0,
-                ]
+            $resultados[] = PermisoSaldo::guardarSaldo(
+                $userId,
+                $anio,
+                PermisoSaldo::TIPO_FERIADO_LEGAL,
+                (float) $validados['dias_feriado_legal']
             );
-            $resultados[] = $saldoFeriado;
 
             // 2. Días Administrativos (Opcional si RRHH ajusta el tope)
             if (isset($validados['dias_administrativos'])) {
-                $existenteAdmin = PermisoSaldo::whereRaw('LOWER(insamu_user_id) = ?', [$userIdLower])
-                    ->where('anio', $anio)
-                    ->where('tipo_permiso', PermisoSaldo::TIPO_ADMINISTRATIVO)
-                    ->first();
-
-                $saldoAdmin = PermisoSaldo::updateOrCreate(
-                    [
-                        'insamu_user_id' => $existenteAdmin ? $existenteAdmin->insamu_user_id : $userId,
-                        'anio' => $anio,
-                        'tipo_permiso' => PermisoSaldo::TIPO_ADMINISTRATIVO,
-                    ],
-                    [
-                        'unidad' => PermisoSaldo::UNIDAD_DIAS,
-                        'dias_totales' => (float) $validados['dias_administrativos'],
-                        'dias_usados' => $existenteAdmin ? (float) $existenteAdmin->dias_usados : 0.0,
-                    ]
+                $resultados[] = PermisoSaldo::guardarSaldo(
+                    $userId,
+                    $anio,
+                    PermisoSaldo::TIPO_ADMINISTRATIVO,
+                    (float) $validados['dias_administrativos']
                 );
-                $resultados[] = $saldoAdmin;
             }
 
             // 3. Compensación de Tiempo (Opcional)
             if (isset($validados['horas_compensacion'])) {
-                $existenteComp = PermisoSaldo::whereRaw('LOWER(insamu_user_id) = ?', [$userIdLower])
-                    ->where('anio', $anio)
-                    ->where('tipo_permiso', PermisoSaldo::TIPO_COMPENSACION_TIEMPO)
-                    ->first();
-
-                $saldoComp = PermisoSaldo::updateOrCreate(
-                    [
-                        'insamu_user_id' => $existenteComp ? $existenteComp->insamu_user_id : $userId,
-                        'anio' => $anio,
-                        'tipo_permiso' => PermisoSaldo::TIPO_COMPENSACION_TIEMPO,
-                    ],
-                    [
-                        'unidad' => PermisoSaldo::UNIDAD_HORAS,
-                        'dias_totales' => (float) $validados['horas_compensacion'],
-                        'dias_usados' => $existenteComp ? (float) $existenteComp->dias_usados : 0.0,
-                    ]
+                $resultados[] = PermisoSaldo::guardarSaldo(
+                    $userId,
+                    $anio,
+                    PermisoSaldo::TIPO_COMPENSACION_TIEMPO,
+                    (float) $validados['horas_compensacion']
                 );
-                $resultados[] = $saldoComp;
             }
 
             LogSistema::registrar(
@@ -172,75 +135,68 @@ class RrhhSaldoController extends Controller
         try {
             foreach ($filas as $indice => $fila) {
                 try {
-                    $userId = trim((string) ($fila['insamu_user_id'] ?? $fila['rut'] ?? $fila['id_funcionario'] ?? ''));
-                    $userIdLower = strtolower($userId);
-                    $anio = (int) ($fila['anio'] ?? $request->input('anio_defecto', now()->year));
+                    $userId = strtolower(trim((string) ($fila['insamu_user_id'] ?? $fila['rut'] ?? $fila['id_funcionario'] ?? '')));
+                    $anioRaw = $fila['anio'] ?? $request->input('anio_defecto', now()->year);
+                    $anio = (int) $anioRaw;
 
-                    if (empty($userId)) {
-                        $errores[] = "Fila #{$indice}: Falta identificador del funcionario.";
+                    if (empty($userId) || strlen($userId) > 64) {
+                        $errores[] = "Fila #{$indice}: Identificador del funcionario inválido o vacío.";
+
+                        continue;
+                    }
+
+                    if (! is_numeric($anioRaw) || $anio < 2000 || $anio > 2100) {
+                        $errores[] = "Fila #{$indice} ({$userId}): Año inválido ({$anioRaw}).";
 
                         continue;
                     }
 
                     // Feriado Legal (Vacaciones: obligatorio en la planilla masiva)
-                    $feriado = isset($fila['dias_feriado_legal']) ? (float) $fila['dias_feriado_legal'] : 15.0;
-                    $existenteFeriado = PermisoSaldo::whereRaw('LOWER(insamu_user_id) = ?', [$userIdLower])
-                        ->where('anio', $anio)
-                        ->where('tipo_permiso', PermisoSaldo::TIPO_FERIADO_LEGAL)
-                        ->first();
+                    $feriadoRaw = $fila['dias_feriado_legal'] ?? 15.0;
+                    if (! is_numeric($feriadoRaw) || (float) $feriadoRaw < 0) {
+                        $errores[] = "Fila #{$indice} ({$userId}): dias_feriado_legal debe ser un número mayor o igual a 0.";
 
-                    PermisoSaldo::updateOrCreate(
-                        [
-                            'insamu_user_id' => $existenteFeriado ? $existenteFeriado->insamu_user_id : $userId,
-                            'anio' => $anio,
-                            'tipo_permiso' => PermisoSaldo::TIPO_FERIADO_LEGAL,
-                        ],
-                        [
-                            'unidad' => PermisoSaldo::UNIDAD_DIAS,
-                            'dias_totales' => $feriado,
-                            'dias_usados' => $existenteFeriado ? (float) $existenteFeriado->dias_usados : 0.0,
-                        ]
+                        continue;
+                    }
+
+                    $tieneAdmin = isset($fila['dias_administrativos']) && $fila['dias_administrativos'] !== '';
+                    if ($tieneAdmin && (! is_numeric($fila['dias_administrativos']) || (float) $fila['dias_administrativos'] < 0 || (float) $fila['dias_administrativos'] > 6)) {
+                        $errores[] = "Fila #{$indice} ({$userId}): dias_administrativos debe estar entre 0 y 6.";
+
+                        continue;
+                    }
+
+                    $tieneComp = isset($fila['horas_compensacion']) && $fila['horas_compensacion'] !== '';
+                    if ($tieneComp && (! is_numeric($fila['horas_compensacion']) || (float) $fila['horas_compensacion'] < 0)) {
+                        $errores[] = "Fila #{$indice} ({$userId}): horas_compensacion debe ser un número mayor o igual a 0.";
+
+                        continue;
+                    }
+
+                    PermisoSaldo::guardarSaldo(
+                        $userId,
+                        $anio,
+                        PermisoSaldo::TIPO_FERIADO_LEGAL,
+                        (float) $feriadoRaw
                     );
 
                     // Días Administrativos opcional
-                    if (isset($fila['dias_administrativos']) && $fila['dias_administrativos'] !== '') {
-                        $existenteAdmin = PermisoSaldo::whereRaw('LOWER(insamu_user_id) = ?', [$userIdLower])
-                            ->where('anio', $anio)
-                            ->where('tipo_permiso', PermisoSaldo::TIPO_ADMINISTRATIVO)
-                            ->first();
-
-                        PermisoSaldo::updateOrCreate(
-                            [
-                                'insamu_user_id' => $existenteAdmin ? $existenteAdmin->insamu_user_id : $userId,
-                                'anio' => $anio,
-                                'tipo_permiso' => PermisoSaldo::TIPO_ADMINISTRATIVO,
-                            ],
-                            [
-                                'unidad' => PermisoSaldo::UNIDAD_DIAS,
-                                'dias_totales' => (float) $fila['dias_administrativos'],
-                                'dias_usados' => $existenteAdmin ? (float) $existenteAdmin->dias_usados : 0.0,
-                            ]
+                    if ($tieneAdmin) {
+                        PermisoSaldo::guardarSaldo(
+                            $userId,
+                            $anio,
+                            PermisoSaldo::TIPO_ADMINISTRATIVO,
+                            (float) $fila['dias_administrativos']
                         );
                     }
 
                     // Compensación opcional
-                    if (isset($fila['horas_compensacion']) && $fila['horas_compensacion'] !== '') {
-                        $existenteComp = PermisoSaldo::whereRaw('LOWER(insamu_user_id) = ?', [$userIdLower])
-                            ->where('anio', $anio)
-                            ->where('tipo_permiso', PermisoSaldo::TIPO_COMPENSACION_TIEMPO)
-                            ->first();
-
-                        PermisoSaldo::updateOrCreate(
-                            [
-                                'insamu_user_id' => $existenteComp ? $existenteComp->insamu_user_id : $userId,
-                                'anio' => $anio,
-                                'tipo_permiso' => PermisoSaldo::TIPO_COMPENSACION_TIEMPO,
-                            ],
-                            [
-                                'unidad' => PermisoSaldo::UNIDAD_HORAS,
-                                'dias_totales' => (float) $fila['horas_compensacion'],
-                                'dias_usados' => $existenteComp ? (float) $existenteComp->dias_usados : 0.0,
-                            ]
+                    if ($tieneComp) {
+                        PermisoSaldo::guardarSaldo(
+                            $userId,
+                            $anio,
+                            PermisoSaldo::TIPO_COMPENSACION_TIEMPO,
+                            (float) $fila['horas_compensacion']
                         );
                     }
 
@@ -298,41 +254,20 @@ class RrhhSaldoController extends Controller
             'insamu_rrhh_user_id' => 'required|string|max:64',
         ]);
 
-        $userId = trim((string) $validados['insamu_user_id']);
+        $userId = strtolower(trim((string) $validados['insamu_user_id']));
         $anio = (int) $validados['anio'];
         $horas = (float) $validados['horas'];
         $rrhhId = $validados['insamu_rrhh_user_id'];
         $motivo = $validados['motivo'] ?? 'Abono mensual de horas extraordinarias';
 
-        $saldo = DB::transaction(function () use ($userId, $anio, $horas, $rrhhId, $motivo) {
-            $saldoActual = PermisoSaldo::obtenerOCrear(
-                $userId,
-                $anio,
-                PermisoSaldo::TIPO_COMPENSACION_TIEMPO,
-                0.0
-            );
-
-            // Operación transaccional: Sumar al acumulado existente
-            $saldoActual->acumularHoras($horas);
-
-            LogSistema::registrar(
-                'INYECCION_COMPENSACION_RRHH',
-                $rrhhId,
-                'permisos_saldos',
-                $saldoActual->id,
-                [
-                    'funcionario_id' => $userId,
-                    'anio' => $anio,
-                    'horas_inyectadas' => $horas,
-                    'nuevo_total_horas' => $saldoActual->dias_totales,
-                    'horas_disponibles' => $saldoActual->cantidad_disponible,
-                    'motivo' => $motivo,
-                    'operado_por_rrhh' => $rrhhId,
-                ]
-            );
-
-            return $saldoActual;
-        });
+        $saldo = PermisoSaldo::abonarCompensacion(
+            $userId,
+            $anio,
+            $horas,
+            $rrhhId,
+            $motivo,
+            'INYECCION_COMPENSACION_RRHH'
+        );
 
         return response()->json([
             'status' => 'success',
@@ -388,7 +323,7 @@ class RrhhSaldoController extends Controller
         }
 
         $saldo = PermisoSaldo::query()
-            ->whereRaw('LOWER(insamu_user_id) = ?', [$userIdNorm])
+            ->where('insamu_user_id', $userIdNorm)
             ->where('anio', $anio)
             ->where('tipo_permiso', $tipo)
             ->first();

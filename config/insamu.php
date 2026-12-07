@@ -11,7 +11,8 @@ return [
     | validar esta clave.
     |
     */
-    'api_secret_key' => env('API_SECRET_KEY', 'default_insamu_secret_change_me'),
+    'api_secret_key' => env('API_SECRET_KEY'),
+    'url' => env('INSAMU_URL', 'https://insamu.mdonihue.cl'),
     'submissions_open_from' => env('PERMISOS_SUBMISSIONS_OPEN_FROM', '2026-12-14'),
     'min_permit_date' => env('PERMISOS_MIN_PERMIT_DATE', '2027-01-01'),
 
@@ -25,8 +26,6 @@ return [
     | - Compensación de Tiempo: 0 horas iniciales (aumenta según horas extra)
     |
     */
-    'dias_totales_defecto' => (float) env('INSAMU_DIAS_TOTALES_DEFECTO', 6.0),
-
     'saldos_defecto' => [
         'administrativo' => [
             'tipo_permiso' => 'administrativo',

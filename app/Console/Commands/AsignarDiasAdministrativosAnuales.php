@@ -5,9 +5,7 @@ namespace App\Console\Commands;
 use App\Models\LogSistema;
 use App\Models\PermisoSaldo;
 use App\Models\PermisoSolicitud;
-use App\Models\User;
 use Illuminate\Console\Command;
-use Illuminate\Console\Scheduling\Schedule;
 use Illuminate\Support\Facades\DB;
 
 class AsignarDiasAdministrativosAnuales extends Command
@@ -29,14 +27,6 @@ class AsignarDiasAdministrativosAnuales extends Command
     protected $description = 'Asigna automáticamente 6 días administrativos a cada funcionario activo cada 1 de enero a las 00:00 (caducidad estricta al 31 de diciembre)';
 
     /**
-     * Define the command's schedule.
-     */
-    public function schedule(Schedule $schedule): void
-    {
-        $schedule->yearlyOn(1, 1, '00:00');
-    }
-
-    /**
      * Execute the console command.
      */
     public function handle(): int
@@ -49,17 +39,16 @@ class AsignarDiasAdministrativosAnuales extends Command
         $userIds = collect();
 
         if ($userFiltro) {
-            $userIds = collect([trim((string) $userFiltro)]);
+            $userIds = collect([strtolower(trim((string) $userFiltro))]);
         } else {
-            // Obtener funcionarios activos conocidos por el sistema
+            // Obtener funcionarios activos conocidos por el sistema (normalizados a minúsculas)
             $saldosUsers = PermisoSaldo::distinct()->pluck('insamu_user_id');
             $solicitudesUsers = PermisoSolicitud::distinct()->pluck('insamu_user_id');
-            $appUsers = User::pluck('name');
 
             $userIds = $saldosUsers
                 ->merge($solicitudesUsers)
-                ->merge($appUsers)
-                ->filter(fn ($u) => ! empty($u))
+                ->map(fn ($u) => strtolower(trim((string) $u)))
+                ->filter(fn (string $u) => $u !== '')
                 ->unique()
                 ->values();
         }
@@ -72,12 +61,11 @@ class AsignarDiasAdministrativosAnuales extends Command
 
         $procesados = 0;
 
-        DB::transaction(function () use ($userIds, $anio, &$procesados) {
+        DB::transaction(function () use ($userIds, $anio, &$procesados): void {
             foreach ($userIds as $userId) {
-                // Vencimiento estricto: Se crea o inicializa el registro del nuevo año
-                // con exactamente 6.0 días totales y 0.0 usados.
-                // Los días no utilizados del año anterior NO se traspasan ni se suman.
-                PermisoSaldo::updateOrCreate(
+                // Vencimiento estricto: crea el saldo del nuevo año con 6.0 días totales y 0.0 usados.
+                // Si el funcionario ya consumió días del año entrante (ej. solicitados en diciembre), se preserva su consumo.
+                PermisoSaldo::firstOrCreate(
                     [
                         'insamu_user_id' => $userId,
                         'anio' => $anio,

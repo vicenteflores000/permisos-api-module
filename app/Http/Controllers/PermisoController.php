@@ -35,24 +35,22 @@ class PermisoController extends Controller
             $userId = trim((string) $request->query('insamu_user_id', ''));
             $userLower = strtolower($userId);
             $rutParam = trim((string) ($request->query('rut_solicitante') ?? $request->query('rut') ?? ''));
-            $cleanRut = preg_replace('/[^0-9kK]/', '', $rutParam !== '' ? $rutParam : $userId);
+            $cleanRut = strtolower((string) preg_replace('/[^0-9kK]/', '', $rutParam !== '' ? $rutParam : $userId));
 
             $query->where(function ($q) use ($userId, $userLower, $rutParam, $cleanRut) {
                 if ($userId !== '') {
-                    $q->where('insamu_user_id', $userId)
-                        ->orWhereRaw('LOWER(insamu_user_id) = ?', [$userLower])
+                    $q->where('insamu_user_id', $userLower)
                         ->orWhere('rut_solicitante', $userId);
                 }
 
                 if ($rutParam !== '') {
                     $q->orWhere('rut_solicitante', $rutParam)
-                        ->orWhere('insamu_user_id', $rutParam);
+                        ->orWhere('insamu_user_id', strtolower($rutParam));
                 }
 
-                if (! empty($cleanRut)) {
+                if ($cleanRut !== '') {
                     $q->orWhere('insamu_user_id', $cleanRut)
-                        ->orWhereRaw("REPLACE(REPLACE(LOWER(rut_solicitante), '.', ''), '-', '') = ?", [strtolower($cleanRut)])
-                        ->orWhereRaw("REPLACE(REPLACE(LOWER(insamu_user_id), '.', ''), '-', '') = ?", [strtolower($cleanRut)]);
+                        ->orWhereRaw("REPLACE(REPLACE(LOWER(rut_solicitante), '.', ''), '-', '') = ?", [$cleanRut]);
                 }
             });
         }
@@ -64,7 +62,7 @@ class PermisoController extends Controller
         if ($request->filled('visador_id')) {
             $visId = strtolower(trim((string) $request->query('visador_id')));
             $query->whereHas('firmas', function ($q) use ($visId) {
-                $q->whereRaw('LOWER(insamu_visador_id) = ?', [$visId]);
+                $q->where('insamu_visador_id', $visId);
             });
         }
 
@@ -82,8 +80,10 @@ class PermisoController extends Controller
         }
 
         $perPage = (int) $request->query('per_page', 20);
-        if ($request->boolean('all') || $perPage > 20) {
+        if ($request->boolean('all')) {
             $perPage = min(max($perPage, 100), 500);
+        } else {
+            $perPage = max(1, min($perPage, 500));
         }
         $permisos = $query->orderBy('created_at', 'desc')->paginate($perPage);
 
@@ -140,9 +140,6 @@ class PermisoController extends Controller
             'motivo' => 'nullable|string|max:1000',
             'archivo' => [
                 Rule::requiredIf(function () use ($request) {
-                    if ($request->filled('archivo_adjunto_url')) {
-                        return false;
-                    }
                     $slug = Str::slug($request->input('tipo_permiso', ''), '_');
 
                     return in_array($slug, [
@@ -158,7 +155,6 @@ class PermisoController extends Controller
                 'mimes:pdf,jpg,jpeg,png,doc,docx',
                 'max:10240',
             ],
-            'archivo_adjunto_url' => 'nullable|string|max:500',
             'archivo_adjunto_nombre' => 'nullable|string|max:255',
             'visadores' => 'nullable|array',
         ], [
@@ -192,9 +188,11 @@ class PermisoController extends Controller
         }
 
         // Si se envió un archivo adjunto, se almacena de forma segura con UUID
+        $archivoAlmacenado = null;
         if ($request->hasFile('archivo')) {
             $archivoSubido = $request->file('archivo');
-            $validados['archivo_adjunto_url'] = $this->almacenarArchivoAdjunto($archivoSubido);
+            $archivoAlmacenado = $this->almacenarArchivoAdjunto($archivoSubido);
+            $validados['archivo_adjunto_url'] = $archivoAlmacenado;
             if (empty($validados['archivo_adjunto_nombre'])) {
                 $validados['archivo_adjunto_nombre'] = $archivoSubido->getClientOriginalName();
             }
@@ -209,6 +207,10 @@ class PermisoController extends Controller
                 'data' => $solicitud,
             ], 201);
         } catch (ValidationException $e) {
+            if ($archivoAlmacenado !== null) {
+                Storage::disk(config('filesystems.default', 'local'))->delete($archivoAlmacenado);
+            }
+
             $errores = $e->errors();
             $primerError = ! empty($errores) ? collect($errores)->flatten()->first() : null;
             $mensaje = isset($errores['saldo'])
@@ -222,6 +224,10 @@ class PermisoController extends Controller
                 'errors' => $errores,
             ], 422);
         } catch (Exception $e) {
+            if ($archivoAlmacenado !== null) {
+                Storage::disk(config('filesystems.default', 'local'))->delete($archivoAlmacenado);
+            }
+
             return response()->json([
                 'status' => 'error',
                 'message' => $e->getMessage(),
@@ -319,9 +325,43 @@ class PermisoController extends Controller
             return $this->subrogarVisador($request, $id);
         }
 
-        if ($request->filled('motivo')) {
-            $solicitud->motivo = $request->input('motivo');
+        $validados = $request->validate([
+            'insamu_user_id' => 'nullable|string|max:64',
+            'motivo' => 'nullable|string|max:1000',
+        ]);
+
+        if (! empty($validados['insamu_user_id'])) {
+            $editorIdLower = strtolower(trim((string) $validados['insamu_user_id']));
+            $solicitanteIdLower = strtolower(trim((string) $solicitud->insamu_user_id));
+            $editorRutClean = strtolower((string) preg_replace('/[^0-9kK]/', '', (string) $validados['insamu_user_id']));
+            $solicitanteRutClean = strtolower((string) preg_replace('/[^0-9kK]/', '', (string) $solicitud->rut_solicitante));
+
+            $esOwner = ($editorIdLower !== '' && $editorIdLower === $solicitanteIdLower)
+                || ($editorRutClean !== '' && $solicitanteRutClean !== '' && $editorRutClean === $solicitanteRutClean);
+
+            if (! $esOwner) {
+                return response()->json([
+                    'status' => 'error',
+                    'message' => 'Solo el funcionario creador de la solicitud puede modificarla.',
+                ], 422);
+            }
+        }
+
+        if (isset($validados['motivo']) && $validados['motivo'] !== '') {
+            $motivoAnterior = $solicitud->motivo;
+            $solicitud->motivo = $validados['motivo'];
             $solicitud->save();
+
+            LogSistema::registrar(
+                'ACTUALIZACION_SOLICITUD',
+                $validados['insamu_user_id'] ?? $solicitud->insamu_user_id,
+                'permisos_solicitudes',
+                $solicitud->id,
+                [
+                    'motivo_anterior' => $motivoAnterior,
+                    'motivo_nuevo' => $solicitud->motivo,
+                ]
+            );
         }
 
         return response()->json([
@@ -441,10 +481,7 @@ class PermisoController extends Controller
             ], 403);
         }
 
-        $validationUrl = request()->query('validation_url');
-        $qrDataUri = request()->query('qr_data_uri');
-
-        $pdf = $this->pdfService->generarPdf($solicitud, $validationUrl, $qrDataUri);
+        $pdf = $this->pdfService->generarPdf($solicitud);
 
         LogSistema::registrar(
             'DESCARGA_PDF',
@@ -482,10 +519,16 @@ class PermisoController extends Controller
         ]);
 
         $archivo = $request->file('archivo');
+        $archivoAnterior = $solicitud->archivo_adjunto_url;
         $rutaAlmacenada = $this->almacenarArchivoAdjunto($archivo);
 
         $solicitud->archivo_adjunto_url = $rutaAlmacenada;
+        $solicitud->archivo_adjunto_nombre = $archivo->getClientOriginalName();
         $solicitud->save();
+
+        if (! empty($archivoAnterior) && $archivoAnterior !== $rutaAlmacenada && $this->esRutaAdjuntoValida($archivoAnterior)) {
+            Storage::disk(config('filesystems.default', 'local'))->delete($archivoAnterior);
+        }
 
         LogSistema::registrar(
             'SUBIDA_ARCHIVO_ADJUNTO',
@@ -524,7 +567,7 @@ class PermisoController extends Controller
             ], 404);
         }
 
-        if (empty($solicitud->archivo_adjunto_url)) {
+        if (empty($solicitud->archivo_adjunto_url) || ! $this->esRutaAdjuntoValida($solicitud->archivo_adjunto_url)) {
             return response()->json([
                 'status' => 'error',
                 'message' => 'La solicitud no cuenta con un archivo adjunto.',
@@ -553,6 +596,16 @@ class PermisoController extends Controller
         }
 
         return Storage::disk($disco)->response($solicitud->archivo_adjunto_url);
+    }
+
+    /**
+     * Verifica que la ruta de adjunto pertenezca exclusivamente a la carpeta de adjuntos sin saltos de directorio.
+     */
+    protected function esRutaAdjuntoValida(string $ruta): bool
+    {
+        return str_starts_with($ruta, 'adjuntos_permisos/')
+            && ! str_contains($ruta, '..')
+            && ! str_contains($ruta, "\0");
     }
 
     /**

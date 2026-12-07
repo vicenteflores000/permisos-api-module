@@ -31,7 +31,7 @@ class LogController extends Controller
             $query->where('entidad_tipo', $request->query('entidad_tipo'));
         }
 
-        $perPage = (int) $request->query('per_page', 25);
+        $perPage = max(1, min((int) $request->query('per_page', 25), 200));
         $logs = $query->orderBy('created_at', 'desc')->paginate($perPage);
 
         return response()->json([
