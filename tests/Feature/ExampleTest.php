@@ -8,11 +8,21 @@ use Tests\TestCase;
 class ExampleTest extends TestCase
 {
     /**
-     * Valida que la raíz retorne el estado operativo y la versión de la API.
+     * Valida que entrar desde un navegador a la raíz redirija a INSAMU.
+     */
+    public function test_the_root_route_redirects_browsers_to_insamu(): void
+    {
+        $response = $this->get('/');
+
+        $response->assertRedirect('https://insamu.mdonihue.cl');
+    }
+
+    /**
+     * Valida que la raíz retorne el estado operativo y la versión de la API cuando se pide JSON.
      */
     public function test_the_application_returns_operational_status_and_version(): void
     {
-        $response = $this->get('/');
+        $response = $this->getJson('/');
 
         $response->assertStatus(200)
             ->assertJson([
@@ -29,7 +39,7 @@ class ExampleTest extends TestCase
         DB::shouldReceive('connection->getPdo')
             ->andThrow(new \Exception('Database connection failed'));
 
-        $response = $this->get('/');
+        $response = $this->getJson('/');
 
         $response->assertStatus(503)
             ->assertJson([
@@ -39,22 +49,12 @@ class ExampleTest extends TestCase
     }
 
     /**
-     * Valida que la interfaz web del Gestor de Saldos y la plantilla CSV sean accesibles.
+     * Valida que los formularios web heredados hayan sido eliminados (solo API).
      */
-    public function test_gestor_saldos_view_and_csv_template_accessible(): void
+    public function test_legacy_web_forms_are_not_exposed(): void
     {
-        // 1. Interfaz Gestor de Saldos RRHH
-        $viewRes = $this->get('/rrhh/gestor-saldos');
-        $viewRes->assertStatus(200)
-            ->assertSee('Gestor de Saldos de Recursos Humanos')
-            ->assertSee('Inicialización de Permisos')
-            ->assertSee('Abono de Compensaciones')
-            ->assertSee('Saldo anual no configurado');
-
-        // 2. Ruta de descarga de plantilla CSV
-        $csvRes = $this->get('/rrhh/plantilla-saldos.csv');
-        $csvRes->assertStatus(200);
-        $this->assertStringContainsString('text/csv', (string) $csvRes->headers->get('content-type'));
-        $this->assertStringContainsString('insamu_user_id', $csvRes->getContent());
+        $this->get('/rrhh/gestor-saldos')->assertStatus(404);
+        $this->get('/solicitar-permiso')->assertStatus(404);
+        $this->get('/rrhh/plantilla-saldos.csv')->assertStatus(404);
     }
 }
