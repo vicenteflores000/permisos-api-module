@@ -19,6 +19,10 @@ class PermisoSolicitud extends Model
 
     public const ESTADO_PENDIENTE_DIRECCION = 'pendiente_direccion';
 
+    public const ESTADO_PENDIENTE_ALCALDIA = 'pendiente_alcaldia';
+
+    public const ESTADO_DEVUELTO_OBSERVACIONES = 'devuelto_observaciones';
+
     public const ESTADO_EN_RRHH = 'en_rrhh';
 
     public const ESTADO_DECRETADO = 'decretado';
@@ -39,6 +43,7 @@ class PermisoSolicitud extends Model
         'fecha_inicio',
         'fecha_fin',
         'fechas_seleccionadas',
+        'horarios_por_dia',
         'dias_solicitados',
         'horas_solicitadas',
         'jornada',
@@ -47,6 +52,7 @@ class PermisoSolicitud extends Model
         'parentesco_fallecimiento',
         'estado',
         'motivo',
+        'localidad_ciudad',
         'archivo_adjunto_url',
         'archivo_adjunto_nombre',
         'visadores',
@@ -60,12 +66,25 @@ class PermisoSolicitud extends Model
         'solicitud_anulacion_en',
         'anulacion_rechazada_en',
         'anulacion_rechazo_motivo',
+        'devuelto_por',
+        'devuelto_por_email',
+        'devuelto_por_cargo',
+        'devuelto_en',
+        'observacion_devolucion',
+        'requiere_firma_alcaldia',
+        'archivo_alcaldia_url',
+        'archivo_alcaldia_nombre',
+        'alcaldia_resuelto_por',
+        'alcaldia_resuelto_email',
+        'alcaldia_resuelto_en',
+        'alcaldia_observaciones',
     ];
 
     protected $casts = [
         'fecha_inicio' => 'date:Y-m-d',
         'fecha_fin' => 'date:Y-m-d',
         'fechas_seleccionadas' => 'array',
+        'horarios_por_dia' => 'array',
         'fecha_decreto' => 'date:Y-m-d',
         'dias_solicitados' => 'float',
         'horas_solicitadas' => 'float',
@@ -73,10 +92,14 @@ class PermisoSolicitud extends Model
         'anulado_en' => 'datetime',
         'solicitud_anulacion_en' => 'datetime',
         'anulacion_rechazada_en' => 'datetime',
+        'devuelto_en' => 'datetime',
+        'requiere_firma_alcaldia' => 'boolean',
+        'alcaldia_resuelto_en' => 'datetime',
     ];
 
     protected $appends = [
         'url_descarga_adjunto',
+        'url_pdf_alcaldia',
     ];
 
     protected function insamuUserId(): Attribute
@@ -93,6 +116,30 @@ class PermisoSolicitud extends Model
         }
 
         return url("/api/permisos/{$this->id}/adjunto");
+    }
+
+    public function getUrlPdfAlcaldiaAttribute(): ?string
+    {
+        if (empty($this->archivo_alcaldia_url)) {
+            return null;
+        }
+
+        return url("/api/permisos/{$this->id}/pdf-alcaldia");
+    }
+
+    public function cometidos(): HasMany
+    {
+        return $this->hasMany(PermisoCometido::class, 'permiso_id')
+            ->orderBy('fecha', 'asc');
+    }
+
+    public function esPorHoras(): bool
+    {
+        $jornadaLower = mb_strtolower(trim((string) ($this->jornada ?? '')));
+
+        return in_array($jornadaLower, ['horas', 'por horas', 'por_horas'], true)
+            || (! empty($this->horas_solicitadas) && (float) $this->horas_solicitadas > 0)
+            || ! empty($this->horarios_por_dia);
     }
 
     public function firmas(): HasMany

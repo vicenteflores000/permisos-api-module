@@ -206,13 +206,23 @@
         <tr>
             <th>Tipo de Permiso</th>
             <td>{{ $solicitud->tipo_permiso }}</td>
-            <th>{{ $solicitud->tipo_saldo === 'compensacion_tiempo' ? 'Horas Solicitadas' : 'Días Solicitados' }}</th>
+            @php
+                $esPorHorasPdf = $solicitud->esPorHoras();
+            @endphp
+            <th>{{ $esPorHorasPdf ? 'Horas Solicitadas' : 'Días Solicitados' }}</th>
             <td>
-                <strong>{{ $solicitud->cantidad_solicitada }} {{ $solicitud->tipo_saldo === 'compensacion_tiempo' ? 'horas' : 'días' }}</strong>
-                @if($solicitud->tipo_saldo === 'compensacion_tiempo' && $solicitud->hora_desde && $solicitud->hora_hasta)
-                    ({{ $solicitud->hora_desde }} a {{ $solicitud->hora_hasta }})
-                @elseif($solicitud->jornada)
-                    ({{ $solicitud->jornada }})
+                @if($esPorHorasPdf)
+                    <strong>{{ $solicitud->horas_solicitadas ?? $solicitud->cantidad_solicitada }} horas</strong>
+                    @if($solicitud->hora_desde && $solicitud->hora_hasta && empty($solicitud->horarios_por_dia))
+                        ({{ $solicitud->hora_desde }} a {{ $solicitud->hora_hasta }})
+                    @else
+                        (Por Horas)
+                    @endif
+                @else
+                    <strong>{{ $solicitud->dias_solicitados }} días</strong>
+                    @if($solicitud->jornada)
+                        ({{ $solicitud->jornada }})
+                    @endif
                 @endif
             </td>
         </tr>
@@ -222,12 +232,33 @@
             <th>Fecha Término</th>
             <td>{{ \Carbon\Carbon::parse($solicitud->fecha_fin)->format('d/m/Y') }}</td>
         </tr>
-        @if(!empty($solicitud->fechas_seleccionadas))
+        @if(!empty($solicitud->horarios_por_dia))
+        <tr>
+            <th>Horarios por Día</th>
+            <td colspan="3">
+                @foreach((array) $solicitud->horarios_por_dia as $hd)
+                    <div>
+                        <strong>{{ \Carbon\Carbon::parse($hd['fecha'])->format('d/m/Y') }}:</strong>
+                        {{ $hd['hora_desde'] ?? '' }} a {{ $hd['hora_hasta'] ?? '' }}
+                        @if(!empty($hd['horas']))
+                            ({{ $hd['horas'] }} hrs)
+                        @endif
+                    </div>
+                @endforeach
+            </td>
+        </tr>
+        @elseif(!empty($solicitud->fechas_seleccionadas))
         <tr>
             <th>Días Puntuales</th>
             <td colspan="3">
                 {{ implode(', ', array_map(fn ($d) => \Carbon\Carbon::parse($d)->format('d/m/Y'), (array) $solicitud->fechas_seleccionadas)) }}
             </td>
+        </tr>
+        @endif
+        @if(!empty($solicitud->localidad_ciudad))
+        <tr>
+            <th>Localidad / Ciudad</th>
+            <td colspan="3">{{ $solicitud->localidad_ciudad }}</td>
         </tr>
         @endif
         @if($solicitud->motivo)
@@ -279,6 +310,28 @@
                 Este documento aún no cuenta con firmas electrónicas aprobadas.
             </p>
         @endforelse
+
+        @if(!empty($solicitud->requiere_firma_alcaldia))
+            <div style="margin-top: 18px; border: 1.5px solid #2d3748; border-radius: 4px; padding: 14px 16px; background-color: #ffffff; page-break-inside: avoid;">
+                <div style="font-size: 9pt; font-weight: bold; color: #1a202c; text-transform: uppercase; letter-spacing: 0.4px; margin-bottom: 10px; border-bottom: 1px solid #cbd5e0; padding-bottom: 4px;">
+                    Autorización y Firma Física — Alcaldía (I. Municipalidad de Doñihue)
+                </div>
+                <table style="width: 100%; border-collapse: collapse; margin-top: 26px;">
+                    <tr>
+                        <td style="width: 55%; text-align: center; border: none; padding-top: 24px;">
+                            <div style="border-top: 1px solid #2d3748; width: 85%; margin: 0 auto 4px auto;"></div>
+                            <div style="font-size: 9pt; font-weight: bold; color: #1a202c;">Sr./Sra. Alcalde(sa)</div>
+                            <div style="font-size: 8pt; color: #4a5568;">Ilustre Municipalidad de Doñihue</div>
+                        </td>
+                        <td style="width: 45%; vertical-align: bottom; border: none; font-size: 8.5pt; color: #2d3748; padding-left: 10px;">
+                            <div style="margin-bottom: 6px;">[ &nbsp; ] Aprueba &nbsp;&nbsp; [ &nbsp; ] Observa &nbsp;&nbsp; [ &nbsp; ] Rechaza</div>
+                            <div>Fecha: ____ / ____ / ________</div>
+                            <div style="margin-top: 6px;">Timbre Alcaldía</div>
+                        </td>
+                    </tr>
+                </table>
+            </div>
+        @endif
     </div>
 
     <div class="section-title">IV. Certificación Digital y Validación de Autenticidad (Código QR)</div>

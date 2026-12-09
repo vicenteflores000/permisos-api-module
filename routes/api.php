@@ -38,6 +38,18 @@ Route::middleware(['insamu.auth'])->group(function () {
         Route::put('/{id}', [PermisoController::class, 'update']);
         Route::patch('/{id}', [PermisoController::class, 'update']);
 
+        // Reenvío de solicitud devuelta con observaciones
+        Route::post('/{id}/reenviar', [PermisoController::class, 'reenviar']);
+
+        // Resolución de Alcaldía (Secretaría DESAM) y descarga del PDF escaneado firmado
+        Route::post('/{id}/resolucion-alcaldia', [PermisoController::class, 'resolverAlcaldia']);
+        Route::get('/{id}/pdf-alcaldia', [PermisoController::class, 'descargarPdfAlcaldia']);
+
+        // Cometidos diarios (Capacitación / Reunión Comisión de Servicio)
+        Route::post('/{id}/cometidos', [PermisoController::class, 'guardarCometido']);
+        Route::get('/{id}/cometidos/{cometidoId}/pdf', [PermisoController::class, 'descargarCometidoPdf']);
+        Route::get('/{id}/cometidos/{cometidoId}/evidencia', [PermisoController::class, 'descargarCometidoEvidencia']);
+
         // Subrogancia Autogestionada
         Route::post('/{id}/subrogar-visador', [PermisoController::class, 'subrogarVisador']);
 
@@ -65,6 +77,7 @@ Route::middleware(['insamu.auth'])->group(function () {
         Route::post('/{id}/aprobar-anulacion', [RrhhController::class, 'aprobarAnulacion']);
         Route::post('/{id}/rechazar-anulacion', [RrhhController::class, 'rechazarAnulacion']);
         Route::post('/{id}/decretar', [RrhhController::class, 'decretar']);
+        Route::post('/{id}/devolver', [RrhhController::class, 'devolver']);
     });
 
     // Recursos Humanos (RRHH) - Gestor de Saldos

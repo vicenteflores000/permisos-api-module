@@ -3,15 +3,15 @@
 namespace App\Http\Controllers;
 
 use App\Models\LogSistema;
+use App\Models\PermisoCometido;
 use App\Models\PermisoSolicitud;
 use App\Services\PdfService;
+use App\Services\PermisoArchivoStorageService;
 use App\Services\PermisoService;
 use Carbon\Carbon;
 use Exception;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
-use Illuminate\Http\UploadedFile;
-use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use Illuminate\Validation\Rule;
 use Illuminate\Validation\ValidationException;
@@ -21,7 +21,8 @@ class PermisoController extends Controller
 {
     public function __construct(
         protected PermisoService $permisoService,
-        protected PdfService $pdfService
+        protected PdfService $pdfService,
+        protected PermisoArchivoStorageService $archivoStorage
     ) {}
 
     /**
@@ -29,7 +30,7 @@ class PermisoController extends Controller
      */
     public function index(Request $request): JsonResponse
     {
-        $query = PermisoSolicitud::with(['firmas']);
+        $query = PermisoSolicitud::with(['firmas', 'cometidos']);
 
         if ($request->filled('insamu_user_id') || $request->filled('rut_solicitante') || $request->filled('rut')) {
             $userId = trim((string) $request->query('insamu_user_id', ''));
@@ -112,6 +113,15 @@ class PermisoController extends Controller
             }
         }
 
+        if (is_string($request->input('horarios_por_dia'))) {
+            $decodedHorarios = json_decode($request->input('horarios_por_dia'), true);
+            if (is_array($decodedHorarios)) {
+                $request->merge(['horarios_por_dia' => $decodedHorarios]);
+            }
+        }
+
+        $requiereFirmaAlcaldia = filter_var($request->input('requiere_firma_alcaldia', false), FILTER_VALIDATE_BOOLEAN);
+
         // Cálculo Simple de Fechas: Se descarta la integración de calendarios de feriados nacionales.
         // La API confía plenamente en la cantidad enviada por el frontend (dias_solicitados u horas_solicitadas)
         // y los descuenta linealmente del saldo del funcionario.
@@ -126,18 +136,26 @@ class PermisoController extends Controller
             'fecha_fin' => 'required_without:fechas_seleccionadas|nullable|date|after_or_equal:fecha_inicio',
             'fechas_seleccionadas' => 'nullable|array',
             'fechas_seleccionadas.*' => 'date',
+            'horarios_por_dia' => 'nullable|array',
+            'horarios_por_dia.*.fecha' => 'required_with:horarios_por_dia|date',
+            'horarios_por_dia.*.hora_desde' => 'required_with:horarios_por_dia|string|max:16',
+            'horarios_por_dia.*.hora_hasta' => 'required_with:horarios_por_dia|string|max:16',
+            'horarios_por_dia.*.horas' => 'nullable|numeric|min:0.25',
             'dias_solicitados' => 'nullable|numeric|min:0',
-            'horas_solicitadas' => 'nullable|numeric|min:0.5',
+            'horas_solicitadas' => 'nullable|numeric|min:0.25',
             'jornada' => 'nullable|string|max:32',
             'hora_desde' => 'nullable|string|max:16',
             'hora_hasta' => 'nullable|string|max:16',
             'parentesco_fallecimiento' => 'nullable|string|max:64',
-            'insamu_visador_id' => 'required|string|max:64',
+            'insamu_visador_id' => [$requiereFirmaAlcaldia ? 'nullable' : 'required', 'string', 'max:64'],
             'nombre_visador' => 'nullable|string|max:255',
             'rut_visador' => 'nullable|string|max:20',
             'cargo_visador' => 'nullable|string|max:255',
             'rol_firma' => 'nullable|string|max:64',
+            'es_subrogante' => 'nullable|boolean',
+            'requiere_firma_alcaldia' => 'nullable|boolean',
             'motivo' => 'nullable|string|max:1000',
+            'localidad_ciudad' => 'nullable|string|max:255',
             'archivo' => [
                 Rule::requiredIf(function () use ($request) {
                     $slug = Str::slug($request->input('tipo_permiso', ''), '_');
@@ -146,9 +164,13 @@ class PermisoController extends Controller
                         'fallecimiento_familiar',
                         'nacimiento_hijo',
                         'capacitacion_autogestionada',
+                        'capacitacion_reunion_servicio',
+                        'capacitacion_reunion_comision_de_servicio',
                     ], true) || str_contains($slug, 'fallecimiento')
                       || str_contains($slug, 'nacimiento')
-                      || str_contains($slug, 'capacitacion');
+                      || str_contains($slug, 'capacitac')
+                      || str_contains($slug, 'reunion')
+                      || str_contains($slug, 'comision');
                 }),
                 'nullable',
                 'file',
@@ -162,6 +184,34 @@ class PermisoController extends Controller
             'archivo.mimes' => 'El archivo adjunto debe ser de formato PDF, JPG, PNG, DOC o DOCX.',
             'archivo.max' => 'El archivo adjunto no puede exceder los 10MB.',
         ]);
+
+        $validados['requiere_firma_alcaldia'] = $requiereFirmaAlcaldia;
+
+        if (! empty($validados['horarios_por_dia']) && is_array($validados['horarios_por_dia'])) {
+            $fechasFromHorarios = array_values(array_unique(array_map(
+                fn (array $h): string => Carbon::parse((string) $h['fecha'])->format('Y-m-d'),
+                $validados['horarios_por_dia']
+            )));
+            sort($fechasFromHorarios);
+            if (empty($validados['fechas_seleccionadas']) && ! empty($fechasFromHorarios)) {
+                $validados['fechas_seleccionadas'] = $fechasFromHorarios;
+            }
+            if (empty($validados['horas_solicitadas'])) {
+                $totalHoras = 0.0;
+                foreach ($validados['horarios_por_dia'] as $h) {
+                    if (isset($h['horas']) && is_numeric($h['horas'])) {
+                        $totalHoras += (float) $h['horas'];
+                    } elseif (! empty($h['hora_desde']) && ! empty($h['hora_hasta'])) {
+                        $mins = Carbon::createFromFormat('H:i', substr((string) $h['hora_desde'], 0, 5))
+                            ->diffInMinutes(Carbon::createFromFormat('H:i', substr((string) $h['hora_hasta'], 0, 5)), false);
+                        $totalHoras += max(0, $mins / 60);
+                    }
+                }
+                if ($totalHoras > 0) {
+                    $validados['horas_solicitadas'] = round($totalHoras, 2);
+                }
+            }
+        }
 
         if (! empty($validados['fechas_seleccionadas']) && is_array($validados['fechas_seleccionadas'])) {
             $fechasNorm = [];
@@ -187,11 +237,20 @@ class PermisoController extends Controller
             ]);
         }
 
-        // Si se envió un archivo adjunto, se almacena de forma segura con UUID
+        // Si se envió un archivo adjunto, se almacena en SharePoint (chunked) o disco local según configuración
         $archivoAlmacenado = null;
         if ($request->hasFile('archivo')) {
             $archivoSubido = $request->file('archivo');
-            $archivoAlmacenado = $this->almacenarArchivoAdjunto($archivoSubido);
+            $archivoAlmacenado = $this->archivoStorage->almacenar($archivoSubido, [
+                'carpeta_local' => 'adjuntos_permisos',
+                'prefijo_local' => 'adjunto',
+                'categoria' => 'respaldo',
+                'fecha' => (string) ($validados['fecha_inicio'] ?? now()->format('Y-m-d')),
+                'establecimiento' => $validados['unidad_solicitante'] ?? $request->input('departamento'),
+                'nombre' => $validados['nombre_solicitante'] ?? null,
+                'rut' => $validados['rut_solicitante'] ?? null,
+                'tipo_permiso' => $validados['tipo_permiso'] ?? null,
+            ]);
             $validados['archivo_adjunto_url'] = $archivoAlmacenado;
             if (empty($validados['archivo_adjunto_nombre'])) {
                 $validados['archivo_adjunto_nombre'] = $archivoSubido->getClientOriginalName();
@@ -208,7 +267,7 @@ class PermisoController extends Controller
             ], 201);
         } catch (ValidationException $e) {
             if ($archivoAlmacenado !== null) {
-                Storage::disk(config('filesystems.default', 'local'))->delete($archivoAlmacenado);
+                $this->archivoStorage->eliminar($archivoAlmacenado);
             }
 
             $errores = $e->errors();
@@ -225,7 +284,7 @@ class PermisoController extends Controller
             ], 422);
         } catch (Exception $e) {
             if ($archivoAlmacenado !== null) {
-                Storage::disk(config('filesystems.default', 'local'))->delete($archivoAlmacenado);
+                $this->archivoStorage->eliminar($archivoAlmacenado);
             }
 
             return response()->json([
@@ -241,7 +300,7 @@ class PermisoController extends Controller
     public function show(int|string $id): JsonResponse
     {
         $cleanId = (int) preg_replace('/[^0-9]/', '', (string) $id);
-        $solicitud = PermisoSolicitud::with(['firmas', 'firmasAprobadas'])->find($cleanId > 0 ? $cleanId : $id);
+        $solicitud = PermisoSolicitud::with(['firmas', 'firmasAprobadas', 'cometidos'])->find($cleanId > 0 ? $cleanId : $id);
 
         if (! $solicitud) {
             return response()->json([
@@ -460,10 +519,10 @@ class PermisoController extends Controller
      * Descarga del PDF inalterable del permiso.
      * BLOQUEADO si la solicitud está en estado 'pendiente_anulacion'.
      */
-    public function descargarPdf(int|string $id)
+    public function descargarPdf(Request $request, int|string $id)
     {
         $cleanId = (int) preg_replace('/[^0-9]/', '', (string) $id);
-        $solicitud = PermisoSolicitud::with(['firmas'])->find($cleanId ?: $id);
+        $solicitud = PermisoSolicitud::with(['firmas', 'cometidos'])->find($cleanId ?: $id);
 
         if (! $solicitud) {
             return response()->json([
@@ -481,7 +540,8 @@ class PermisoController extends Controller
             ], 403);
         }
 
-        $pdf = $this->pdfService->generarPdf($solicitud);
+        $validationUrl = trim((string) $request->query('validation_url', ''));
+        $pdf = $this->pdfService->generarPdf($solicitud, $validationUrl !== '' ? $validationUrl : null);
 
         LogSistema::registrar(
             'DESCARGA_PDF',
@@ -494,6 +554,301 @@ class PermisoController extends Controller
         $nombreArchivo = sprintf('permiso_insamu_%06d.pdf', $solicitud->id);
 
         return $pdf->stream($nombreArchivo);
+    }
+
+    /**
+     * Solicitante: Corregir y reenviar una solicitud en estado 'devuelto_observaciones' (sin cambiar tipo_permiso).
+     */
+    public function reenviar(Request $request, int $id): JsonResponse
+    {
+        $solicitud = PermisoSolicitud::find($id);
+        if (! $solicitud) {
+            return response()->json([
+                'status' => 'error',
+                'message' => "Solicitud #{$id} no encontrada.",
+            ], 404);
+        }
+
+        foreach (['visadores', 'fechas_seleccionadas', 'horarios_por_dia'] as $jsonField) {
+            if (is_string($request->input($jsonField))) {
+                $decoded = json_decode($request->input($jsonField), true);
+                if (is_array($decoded)) {
+                    $request->merge([$jsonField => $decoded]);
+                }
+            }
+        }
+
+        $validados = $request->validate([
+            'insamu_user_id' => 'required|string|max:64',
+            'tipo_permiso' => 'nullable|string|max:100',
+            'unidad_solicitante' => 'nullable|string|max:255',
+            'fecha_inicio' => 'required_without:fechas_seleccionadas|nullable|date',
+            'fecha_fin' => 'required_without:fechas_seleccionadas|nullable|date|after_or_equal:fecha_inicio',
+            'fechas_seleccionadas' => 'nullable|array',
+            'fechas_seleccionadas.*' => 'date',
+            'horarios_por_dia' => 'nullable|array',
+            'horarios_por_dia.*.fecha' => 'required_with:horarios_por_dia|date',
+            'horarios_por_dia.*.hora_desde' => 'required_with:horarios_por_dia|string|max:16',
+            'horarios_por_dia.*.hora_hasta' => 'required_with:horarios_por_dia|string|max:16',
+            'horarios_por_dia.*.horas' => 'nullable|numeric|min:0.25',
+            'dias_solicitados' => 'nullable|numeric|min:0',
+            'horas_solicitadas' => 'nullable|numeric|min:0.25',
+            'jornada' => 'nullable|string|max:32',
+            'hora_desde' => 'nullable|string|max:16',
+            'hora_hasta' => 'nullable|string|max:16',
+            'parentesco_fallecimiento' => 'nullable|string|max:64',
+            'motivo' => 'nullable|string|max:1000',
+            'localidad_ciudad' => 'nullable|string|max:255',
+            'es_subrogante' => 'nullable|boolean',
+            'visadores' => 'nullable|array',
+            'archivo' => 'nullable|file|mimes:pdf,jpg,jpeg,png,doc,docx|max:10240',
+        ]);
+
+        $archivoAlmacenado = null;
+        $archivoAnterior = $solicitud->archivo_adjunto_url;
+        if ($request->hasFile('archivo')) {
+            $archivoSubido = $request->file('archivo');
+            $fechaAplica = (string) ($validados['fecha_inicio'] ?? $solicitud->fecha_inicio?->format('Y-m-d') ?? now()->format('Y-m-d'));
+            $archivoAlmacenado = $this->archivoStorage->almacenar($archivoSubido, [
+                'carpeta_local' => 'adjuntos_permisos',
+                'prefijo_local' => 'adjunto',
+                'categoria' => 'respaldo',
+                'fecha' => $fechaAplica,
+                'establecimiento' => $validados['unidad_solicitante'] ?? $solicitud->unidad_solicitante,
+                'nombre' => $solicitud->nombre_solicitante,
+                'rut' => $solicitud->rut_solicitante,
+                'tipo_permiso' => $solicitud->tipo_permiso,
+                'folio' => $solicitud->id,
+            ]);
+            $validados['archivo_adjunto_url'] = $archivoAlmacenado;
+            $validados['archivo_adjunto_nombre'] = $archivoSubido->getClientOriginalName();
+        }
+
+        try {
+            $actualizada = $this->permisoService->reenviarSolicitud($solicitud, $validados);
+
+            if ($archivoAlmacenado !== null && ! empty($archivoAnterior) && $archivoAnterior !== $archivoAlmacenado && $this->archivoStorage->esReferenciaValida($archivoAnterior, 'adjuntos_permisos/')) {
+                $this->archivoStorage->eliminar($archivoAnterior);
+            }
+
+            return response()->json([
+                'status' => 'success',
+                'message' => 'Solicitud corregida y reenviada correctamente.',
+                'data' => $actualizada,
+            ]);
+        } catch (ValidationException $e) {
+            if ($archivoAlmacenado !== null) {
+                $this->archivoStorage->eliminar($archivoAlmacenado);
+            }
+            $errores = $e->errors();
+            $primerError = ! empty($errores) ? collect($errores)->flatten()->first() : 'Error de validación al reenviar.';
+
+            return response()->json([
+                'status' => 'error',
+                'message' => $primerError,
+                'errors' => $errores,
+            ], 422);
+        } catch (Exception $e) {
+            if ($archivoAlmacenado !== null) {
+                $this->archivoStorage->eliminar($archivoAlmacenado);
+            }
+
+            return response()->json([
+                'status' => 'error',
+                'message' => $e->getMessage(),
+            ], 422);
+        }
+    }
+
+    /**
+     * Secretaría DESAM: Registra aprobación, devolución o rechazo físico de Alcaldía con PDF escaneado obligatorio.
+     */
+    public function resolverAlcaldia(Request $request, int $id): JsonResponse
+    {
+        $solicitud = PermisoSolicitud::find($id);
+        if (! $solicitud) {
+            return response()->json([
+                'status' => 'error',
+                'message' => "Solicitud #{$id} no encontrada.",
+            ], 404);
+        }
+
+        $validados = $request->validate([
+            'accion' => 'required|in:aprobar,devolver,rechazar',
+            'insamu_user_id' => 'required|string|max:64',
+            'nombre_firmante' => 'nullable|string|max:255',
+            'rut_firmante' => 'nullable|string|max:20',
+            'observaciones' => 'nullable|string|max:1000|required_if:accion,devolver,rechazar',
+            'archivo_alcaldia' => 'required|file|mimes:pdf,jpg,jpeg,png|max:15360',
+        ], [
+            'archivo_alcaldia.required' => 'Debe adjuntar el documento escaneado firmado o resuelto por Alcaldía.',
+        ]);
+
+        $archivo = $request->file('archivo_alcaldia');
+        $rutaAlmacenada = $this->archivoStorage->almacenar($archivo, [
+            'carpeta_local' => 'alcaldia_permisos',
+            'prefijo_local' => 'alcaldia',
+            'categoria' => 'alcaldia',
+            'fecha' => (string) ($solicitud->fecha_inicio?->format('Y-m-d') ?? now()->format('Y-m-d')),
+            'establecimiento' => $solicitud->unidad_solicitante,
+            'nombre' => $solicitud->nombre_solicitante,
+            'rut' => $solicitud->rut_solicitante,
+            'tipo_permiso' => $solicitud->tipo_permiso,
+            'folio' => $solicitud->id,
+        ]);
+        $validados['archivo_alcaldia_url'] = $rutaAlmacenada;
+        $validados['archivo_alcaldia_nombre'] = $archivo->getClientOriginalName();
+
+        try {
+            $actualizada = $this->permisoService->resolverAlcaldia($solicitud, $validados);
+
+            return response()->json([
+                'status' => 'success',
+                'message' => 'Resolución de Alcaldía registrada correctamente.',
+                'data' => $actualizada,
+            ]);
+        } catch (Exception $e) {
+            $this->archivoStorage->eliminar($rutaAlmacenada);
+
+            return response()->json([
+                'status' => 'error',
+                'message' => $e->getMessage(),
+            ], 422);
+        }
+    }
+
+    /**
+     * Descarga el documento PDF escaneado firmado por Alcaldía.
+     */
+    public function descargarPdfAlcaldia(Request $request, int $id): Response
+    {
+        $solicitud = PermisoSolicitud::find($id);
+        if (! $solicitud || ! $this->archivoStorage->esReferenciaValida($solicitud->archivo_alcaldia_url, 'alcaldia_permisos/')) {
+            return response()->json([
+                'status' => 'error',
+                'message' => 'El permiso no cuenta con documento escaneado de Alcaldía.',
+            ], 404);
+        }
+
+        return $this->archivoStorage->descargar(
+            (string) $solicitud->archivo_alcaldia_url,
+            $solicitud->archivo_alcaldia_nombre ?? "permiso_alcaldia_{$id}.pdf",
+            $request->boolean('download')
+        );
+    }
+
+    /**
+     * Funcionario: Guarda o actualiza el cometido diario de un permiso de Capacitación / Reunión Comisión de Servicio.
+     */
+    public function guardarCometido(Request $request, int $id): JsonResponse
+    {
+        $solicitud = PermisoSolicitud::find($id);
+        if (! $solicitud) {
+            return response()->json([
+                'status' => 'error',
+                'message' => "Solicitud #{$id} no encontrada.",
+            ], 404);
+        }
+
+        $validados = $request->validate([
+            'insamu_user_id' => 'required|string|max:64',
+            'registrado_por' => 'nullable|string|max:128',
+            'fecha' => 'required|date',
+            'localidad_ciudad' => 'nullable|string|max:255',
+            'pago_viatico' => 'nullable|boolean',
+            'pago_pasajes' => 'nullable|boolean',
+            'uso_vehiculo' => 'required|in:no,particular,municipal',
+            'patente' => 'nullable|string|max:20',
+            'observaciones' => 'nullable|string|max:1000',
+            'evidencia' => 'nullable|file|mimes:pdf,jpg,jpeg,png,doc,docx|max:10240',
+        ]);
+
+        $rutaEvidencia = null;
+        if ($request->hasFile('evidencia')) {
+            $archivo = $request->file('evidencia');
+            $rutaEvidencia = $this->archivoStorage->almacenar($archivo, [
+                'carpeta_local' => 'cometidos_evidencias',
+                'prefijo_local' => 'cometido',
+                'categoria' => 'cometido',
+                'fecha' => Carbon::parse((string) $validados['fecha'])->format('Y-m-d'),
+                'establecimiento' => $solicitud->unidad_solicitante,
+                'nombre' => $solicitud->nombre_solicitante,
+                'rut' => $solicitud->rut_solicitante,
+                'tipo_permiso' => $solicitud->tipo_permiso,
+                'folio' => $solicitud->id,
+            ]);
+            $validados['evidencia_url'] = $rutaEvidencia;
+            $validados['evidencia_nombre'] = $archivo->getClientOriginalName();
+        }
+
+        try {
+            $cometido = $this->permisoService->guardarCometido($solicitud, $validados);
+
+            return response()->json([
+                'status' => 'success',
+                'message' => 'Cometido registrado correctamente.',
+                'data' => $cometido,
+            ], 201);
+        } catch (ValidationException $e) {
+            if ($rutaEvidencia !== null) {
+                $this->archivoStorage->eliminar($rutaEvidencia);
+            }
+            $errores = $e->errors();
+            $primerError = ! empty($errores) ? collect($errores)->flatten()->first() : 'Error de validación del cometido.';
+
+            return response()->json([
+                'status' => 'error',
+                'message' => $primerError,
+                'errors' => $errores,
+            ], 422);
+        } catch (Exception $e) {
+            if ($rutaEvidencia !== null) {
+                $this->archivoStorage->eliminar($rutaEvidencia);
+            }
+
+            return response()->json([
+                'status' => 'error',
+                'message' => $e->getMessage(),
+            ], 422);
+        }
+    }
+
+    /**
+     * Genera y transmite el PDF del formulario de Cometido diario.
+     */
+    public function descargarCometidoPdf(int $id, int $cometidoId)
+    {
+        $solicitud = PermisoSolicitud::with(['firmasAprobadas'])->find($id);
+        if (! $solicitud) {
+            return response()->json(['status' => 'error', 'message' => "Solicitud #{$id} no encontrada."], 404);
+        }
+
+        $cometido = PermisoCometido::where('permiso_id', $solicitud->id)->find($cometidoId);
+        if (! $cometido) {
+            return response()->json(['status' => 'error', 'message' => "Cometido #{$cometidoId} no encontrado."], 404);
+        }
+
+        $pdf = $this->pdfService->generarCometidoPdf($solicitud, $cometido);
+        $fechaSlug = Carbon::parse($cometido->fecha)->format('Ymd');
+
+        return $pdf->stream(sprintf('cometido_permiso_%06d_%s.pdf', $solicitud->id, $fechaSlug));
+    }
+
+    /**
+     * Descarga el archivo de evidencia adjunto a un cometido diario.
+     */
+    public function descargarCometidoEvidencia(Request $request, int $id, int $cometidoId): Response
+    {
+        $cometido = PermisoCometido::where('permiso_id', $id)->find($cometidoId);
+        if (! $cometido || ! $this->archivoStorage->esReferenciaValida($cometido->evidencia_url, 'cometidos_evidencias/')) {
+            return response()->json(['status' => 'error', 'message' => 'Evidencia de cometido no encontrada.'], 404);
+        }
+
+        return $this->archivoStorage->descargar(
+            (string) $cometido->evidencia_url,
+            $cometido->evidencia_nombre ?? "evidencia_cometido_{$cometidoId}.pdf",
+            $request->boolean('download')
+        );
     }
 
     /**
@@ -520,14 +875,24 @@ class PermisoController extends Controller
 
         $archivo = $request->file('archivo');
         $archivoAnterior = $solicitud->archivo_adjunto_url;
-        $rutaAlmacenada = $this->almacenarArchivoAdjunto($archivo);
+        $rutaAlmacenada = $this->archivoStorage->almacenar($archivo, [
+            'carpeta_local' => 'adjuntos_permisos',
+            'prefijo_local' => 'adjunto',
+            'categoria' => 'respaldo',
+            'fecha' => (string) ($solicitud->fecha_inicio?->format('Y-m-d') ?? now()->format('Y-m-d')),
+            'establecimiento' => $solicitud->unidad_solicitante,
+            'nombre' => $solicitud->nombre_solicitante,
+            'rut' => $solicitud->rut_solicitante,
+            'tipo_permiso' => $solicitud->tipo_permiso,
+            'folio' => $solicitud->id,
+        ]);
 
         $solicitud->archivo_adjunto_url = $rutaAlmacenada;
         $solicitud->archivo_adjunto_nombre = $archivo->getClientOriginalName();
         $solicitud->save();
 
-        if (! empty($archivoAnterior) && $archivoAnterior !== $rutaAlmacenada && $this->esRutaAdjuntoValida($archivoAnterior)) {
-            Storage::disk(config('filesystems.default', 'local'))->delete($archivoAnterior);
+        if (! empty($archivoAnterior) && $archivoAnterior !== $rutaAlmacenada && $this->archivoStorage->esReferenciaValida($archivoAnterior, 'adjuntos_permisos/')) {
+            $this->archivoStorage->eliminar($archivoAnterior);
         }
 
         LogSistema::registrar(
@@ -567,19 +932,10 @@ class PermisoController extends Controller
             ], 404);
         }
 
-        if (empty($solicitud->archivo_adjunto_url) || ! $this->esRutaAdjuntoValida($solicitud->archivo_adjunto_url)) {
+        if (! $this->archivoStorage->esReferenciaValida($solicitud->archivo_adjunto_url, 'adjuntos_permisos/')) {
             return response()->json([
                 'status' => 'error',
                 'message' => 'La solicitud no cuenta con un archivo adjunto.',
-            ], 404);
-        }
-
-        $disco = config('filesystems.default', 'local');
-
-        if (! Storage::disk($disco)->exists($solicitud->archivo_adjunto_url)) {
-            return response()->json([
-                'status' => 'error',
-                'message' => 'El archivo adjunto no fue encontrado en el almacenamiento.',
             ], 404);
         }
 
@@ -591,33 +947,10 @@ class PermisoController extends Controller
             ['archivo' => $solicitud->archivo_adjunto_url]
         );
 
-        if ($request->boolean('download')) {
-            return Storage::disk($disco)->download($solicitud->archivo_adjunto_url);
-        }
-
-        return Storage::disk($disco)->response($solicitud->archivo_adjunto_url);
-    }
-
-    /**
-     * Verifica que la ruta de adjunto pertenezca exclusivamente a la carpeta de adjuntos sin saltos de directorio.
-     */
-    protected function esRutaAdjuntoValida(string $ruta): bool
-    {
-        return str_starts_with($ruta, 'adjuntos_permisos/')
-            && ! str_contains($ruta, '..')
-            && ! str_contains($ruta, "\0");
-    }
-
-    /**
-     * Almacena de manera segura un archivo adjunto renombrándolo con UUID para evitar colisiones y riesgos de seguridad.
-     */
-    protected function almacenarArchivoAdjunto(UploadedFile $archivo): string
-    {
-        $extension = strtolower($archivo->getClientOriginalExtension() ?: $archivo->guessExtension() ?: 'bin');
-        $nombreSeguro = 'adjunto_'.Str::uuid()->toString().'.'.$extension;
-        $directorio = 'adjuntos_permisos/'.date('Y/m');
-        $disco = config('filesystems.default', 'local');
-
-        return $archivo->storeAs($directorio, $nombreSeguro, $disco);
+        return $this->archivoStorage->descargar(
+            (string) $solicitud->archivo_adjunto_url,
+            $solicitud->archivo_adjunto_nombre,
+            $request->boolean('download')
+        );
     }
 }

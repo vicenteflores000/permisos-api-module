@@ -14,9 +14,10 @@ class SolapamientoFechasValidator
      * 1. Si la solicitud nueva o la existente es de Día Completo (jornada Completa / días >= 1), no se permite ninguna otra solicitud en esa fecha.
      * 2. Si ambas son parciales (ej. media jornada administrativa + compensación horaria), se permite la concurrencia.
      * 3. Si ambas son media jornada y coinciden en el mismo turno (ej. Mañana con Mañana), se bloquea.
-     * 4. Si ambas son compensaciones de horas en la misma fecha y sus rangos horarios se cruzan, se bloquea.
+     * 4. Si ambas son por horas en la misma fecha y sus rangos horarios se cruzan, se bloquea (soportando horarios distintos por día).
      *
      * @param  array<int, string>|null  $fechasSeleccionadas
+     * @param  array<int, array<string, mixed>>|null  $horariosPorDia
      */
     public function validar(
         string $userId,
@@ -28,12 +29,14 @@ class SolapamientoFechasValidator
         ?float $horasSolicitadas,
         ?string $horaDesde,
         ?string $horaHasta,
-        ?array $fechasSeleccionadas = null
+        ?array $fechasSeleccionadas = null,
+        ?int $excluirSolicitudId = null,
+        ?array $horariosPorDia = null
     ): void {
         $userIdLower = strtolower(trim($userId));
         $rutClean = strtolower((string) preg_replace('/[^0-9kK]/', '', (string) $rutSolicitante));
 
-        $solicitudes = PermisoSolicitud::query()
+        $query = PermisoSolicitud::query()
             ->where(function ($q) use ($userIdLower, $rutClean): void {
                 $q->where('insamu_user_id', $userIdLower);
                 if ($rutClean !== '') {
@@ -47,19 +50,25 @@ class SolapamientoFechasValidator
             ->where(function ($q) use ($fechaInicioStr, $fechaFinStr): void {
                 $q->where('fecha_inicio', '<=', $fechaFinStr)
                     ->where('fecha_fin', '>=', $fechaInicioStr);
-            })
-            ->get();
+            });
+
+        if ($excluirSolicitudId !== null && $excluirSolicitudId > 0) {
+            $query->where('id', '!=', $excluirSolicitudId);
+        }
+
+        $solicitudes = $query->get();
 
         if ($solicitudes->isEmpty()) {
             return;
         }
 
-        $jornadaLower = strtolower(trim($jornada));
-        $esHorasNuevo = ! empty($horasSolicitadas) || $jornadaLower === 'horas';
+        $jornadaLower = mb_strtolower(trim($jornada));
+        $esHorasNuevo = ! empty($horasSolicitadas) || in_array($jornadaLower, ['horas', 'por horas', 'por_horas'], true) || ! empty($horariosPorDia);
         $esMediaJornadaNuevo = in_array($jornadaLower, ['mañana', 'tarde'], true) || ($diasSolicitados == 0.5 && ! $esHorasNuevo);
         $esDiaCompletoNuevo = ! $esHorasNuevo && ! $esMediaJornadaNuevo;
 
         $fechasNuevas = $this->expandirFechas($fechaInicioStr, $fechaFinStr, $fechasSeleccionadas);
+        $mapaHorariosNuevo = $this->mapearHorariosPorDia($horariosPorDia, $fechasNuevas, $horaDesde, $horaHasta);
 
         foreach ($solicitudes as $existente) {
             $fechasExistentes = $this->expandirFechas(
@@ -75,8 +84,10 @@ class SolapamientoFechasValidator
 
             $diaSolapado = Carbon::parse($coincidencias[0])->format('d/m/Y');
 
-            $jornadaExistLower = strtolower(trim((string) $existente->jornada));
-            $esHorasExistente = ! empty($existente->horas_solicitadas) || ($jornadaExistLower === 'horas');
+            $jornadaExistLower = mb_strtolower(trim((string) $existente->jornada));
+            $esHorasExistente = ! empty($existente->horas_solicitadas)
+                || in_array($jornadaExistLower, ['horas', 'por horas', 'por_horas'], true)
+                || ! empty($existente->horarios_por_dia);
             $esMediaJornadaExistente = in_array($jornadaExistLower, ['mañana', 'tarde'], true)
                 || ((float) $existente->dias_solicitados == 0.5 && ! $esHorasExistente);
             $esDiaCompletoExistente = ! $esHorasExistente && ! $esMediaJornadaExistente;
@@ -111,24 +122,67 @@ class SolapamientoFechasValidator
                 }
             }
 
-            // Regla 4: Si ambas son compensación horaria en la misma fecha y se cruzan en horario
+            // Regla 4: Si ambas son por horas en alguna fecha coincidente y se cruzan en horario
             if ($esHorasNuevo && $esHorasExistente) {
-                if ($horaDesde && $horaHasta && $existente->hora_desde && $existente->hora_hasta) {
-                    $hDesdeNueva = substr($horaDesde, 0, 5);
-                    $hHastaNueva = substr($horaHasta, 0, 5);
-                    $hDesdeExist = substr($existente->hora_desde, 0, 5);
-                    $hHastaExist = substr($existente->hora_hasta, 0, 5);
+                $mapaHorariosExist = $this->mapearHorariosPorDia(
+                    is_array($existente->horarios_por_dia) ? $existente->horarios_por_dia : null,
+                    $fechasExistentes,
+                    $existente->hora_desde,
+                    $existente->hora_hasta
+                );
 
-                    if ($hDesdeNueva < $hHastaExist && $hHastaNueva > $hDesdeExist) {
+                foreach ($coincidencias as $fechaCoincidente) {
+                    $rangoNuevo = $mapaHorariosNuevo[$fechaCoincidente] ?? null;
+                    $rangoExist = $mapaHorariosExist[$fechaCoincidente] ?? null;
+                    if (! $rangoNuevo || ! $rangoExist) {
+                        continue;
+                    }
+
+                    if ($rangoNuevo['desde'] < $rangoExist['hasta'] && $rangoNuevo['hasta'] > $rangoExist['desde']) {
+                        $diaFmt = Carbon::parse($fechaCoincidente)->format('d/m/Y');
                         throw ValidationException::withMessages([
                             'hora_desde' => [
-                                "El horario solicitado ({$hDesdeNueva} a {$hHastaNueva}) se solapa con otro permiso de compensación horaria activo (#{$existente->id}: {$hDesdeExist} a {$hHastaExist}) para el {$diaSolapado}.",
+                                "El horario solicitado ({$rangoNuevo['desde']} a {$rangoNuevo['hasta']}) se solapa con otro permiso horario activo (#{$existente->id}: {$rangoExist['desde']} a {$rangoExist['hasta']}) para el {$diaFmt}.",
                             ],
                         ]);
                     }
                 }
             }
         }
+    }
+
+    /**
+     * @param  array<int, array<string, mixed>>|null  $horariosPorDia
+     * @param  array<int, string>  $fechas
+     * @return array<string, array{desde: string, hasta: string}>
+     */
+    protected function mapearHorariosPorDia(?array $horariosPorDia, array $fechas, ?string $horaDesdeDefault, ?string $horaHastaDefault): array
+    {
+        $mapa = [];
+
+        if (! empty($horariosPorDia)) {
+            foreach ($horariosPorDia as $item) {
+                if (! is_array($item) || empty($item['fecha']) || empty($item['hora_desde']) || empty($item['hora_hasta'])) {
+                    continue;
+                }
+                $mapa[(string) $item['fecha']] = [
+                    'desde' => substr((string) $item['hora_desde'], 0, 5),
+                    'hasta' => substr((string) $item['hora_hasta'], 0, 5),
+                ];
+            }
+        }
+
+        if (! empty($horaDesdeDefault) && ! empty($horaHastaDefault)) {
+            $d = substr($horaDesdeDefault, 0, 5);
+            $h = substr($horaHastaDefault, 0, 5);
+            foreach ($fechas as $f) {
+                if (! isset($mapa[$f])) {
+                    $mapa[$f] = ['desde' => $d, 'hasta' => $h];
+                }
+            }
+        }
+
+        return $mapa;
     }
 
     /**

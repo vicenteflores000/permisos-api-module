@@ -25,7 +25,7 @@ class FirmaController extends Controller
             'token_correo' => 'nullable|string',
             'permiso_id' => 'nullable|integer',
             'insamu_visador_id' => 'nullable|string|max:64',
-            'accion' => 'required|in:aprobar,rechazar,APROBAR,RECHAZAR',
+            'accion' => 'required|in:aprobar,rechazar,devolver,APROBAR,RECHAZAR,DEVOLVER',
             'motivo_rechazo' => 'nullable|string|max:1000|required_if:accion,rechazar,RECHAZAR',
             'nombre_firmante' => 'nullable|string|max:255',
             'rut_firmante' => 'nullable|string|max:20',
@@ -36,7 +36,7 @@ class FirmaController extends Controller
             'siguiente_cargo_visador' => 'nullable|string|max:255',
             'rol_firma' => 'nullable|string|max:64',
             'es_subrogante' => 'nullable|boolean',
-            'observaciones' => 'nullable|string|max:1000',
+            'observaciones' => 'nullable|string|max:1000|required_if:accion,devolver,DEVOLVER',
             'decreto_numero' => 'nullable|string|max:64',
         ]);
 

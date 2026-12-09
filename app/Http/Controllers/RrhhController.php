@@ -123,4 +123,43 @@ class RrhhController extends Controller
             ], 422);
         }
     }
+
+    /**
+     * RRHH: Devolver solicitud con observaciones antes de decretar.
+     */
+    public function devolver(Request $request, int $id): JsonResponse
+    {
+        $solicitud = PermisoSolicitud::find($id);
+
+        if (! $solicitud) {
+            return response()->json([
+                'status' => 'error',
+                'message' => "Solicitud #{$id} no encontrada.",
+            ], 404);
+        }
+
+        $validados = $request->validate([
+            'insamu_rrhh_user_id' => 'nullable|string|max:64',
+            'insamu_user_id' => 'nullable|string|max:64',
+            'nombre_firmante' => 'nullable|string|max:255',
+            'rut_firmante' => 'nullable|string|max:20',
+            'cargo_firmante' => 'nullable|string|max:255',
+            'observaciones' => 'required|string|min:5|max:1000',
+        ]);
+
+        try {
+            $solicitudActualizada = $this->permisoService->devolverPorRrhh($solicitud, $validados);
+
+            return response()->json([
+                'status' => 'success',
+                'message' => "Permiso #{$id} devuelto con observaciones al solicitante.",
+                'data' => $solicitudActualizada,
+            ]);
+        } catch (Exception $e) {
+            return response()->json([
+                'status' => 'error',
+                'message' => $e->getMessage(),
+            ], 422);
+        }
+    }
 }

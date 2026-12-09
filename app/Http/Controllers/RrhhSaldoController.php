@@ -305,6 +305,28 @@ class RrhhSaldoController extends Controller
             ]);
         }
 
+        // Caso especial: Capacitación Auto-Gestionada (tope 5 días anuales, jornada completa obligatoria)
+        if (PermisoService::esCapacitacionAutogestionada($tipoInput)) {
+            $usoCap = PermisoService::calcularUsoCapacitacionAutogestionada($userIdNorm, $anio);
+
+            return response()->json([
+                'status' => 'success',
+                'data' => array_merge([
+                    'configurado' => true,
+                    'requiere_saldo' => true,
+                    'tipo_permiso' => 'capacitacion_autogestionada',
+                    'anio' => $anio,
+                    'unidad' => PermisoSaldo::UNIDAD_DIAS,
+                    'cantidad_total' => $usoCap['tope_anual'],
+                    'cantidad_usada' => $usoCap['usados_anio'],
+                    'cantidad_disponible' => $usoCap['dias_anio_disponibles'],
+                    'detalle_texto' => "Te quedan {$usoCap['dias_anio_disponibles']} de 5 días anuales disponibles en {$anio} (solo jornada completa).",
+                    'bloqueo_preventivo' => false,
+                    'mensaje' => null,
+                ], $usoCap),
+            ]);
+        }
+
         $tipo = PermisoSaldo::normalizarTipoPermiso($tipoInput);
 
         // Si es un permiso no contabilizable (ej. Duelo, Maternidad)

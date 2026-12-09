@@ -35,4 +35,16 @@ return [
         ],
     ],
 
+    'sharepoint' => [
+        'driver' => env('PERMISOS_STORAGE_DRIVER', 'local'),
+        'tenant_id' => env('SHAREPOINT_TENANT_ID', env('AZURE_TENANT_ID', '')),
+        'client_id' => env('SHAREPOINT_CLIENT_ID', env('AZURE_CLIENT_ID', '')),
+        'client_secret' => env('SHAREPOINT_CLIENT_SECRET', env('AZURE_CLIENT_SECRET', '')),
+        'site_hostname' => env('SHAREPOINT_SITE_HOSTNAME', 'mdonihue.sharepoint.com'),
+        'site_path' => env('SHAREPOINT_SITE_PATH', '/sites/ArchivosSalud'),
+        'drive_id' => env('SHAREPOINT_DRIVE_ID', ''),
+        'root_folder' => env('SHAREPOINT_ROOT_FOLDER', 'Permisos'),
+        'chunk_size_bytes' => (int) env('SHAREPOINT_CHUNK_SIZE_BYTES', 320 * 1024 * 4),
+    ],
+
 ];

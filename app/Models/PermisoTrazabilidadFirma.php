@@ -84,6 +84,29 @@ class PermisoTrazabilidadFirma extends Model
     }
 
     /**
+     * Registra la devolución con observaciones en la trazabilidad.
+     */
+    public function registrarDevolucion(string $observacion, array $datosVisador = []): void
+    {
+        $this->estado_firma = 'devuelto';
+        $this->observaciones = $observacion;
+        $this->fecha_accion = now();
+        $this->token_correo = null;
+
+        if (! empty($datosVisador['nombre'])) {
+            $this->nombre_visador = $datosVisador['nombre'];
+        }
+        if (! empty($datosVisador['rut'])) {
+            $this->rut_visador = $datosVisador['rut'];
+        }
+        if (! empty($datosVisador['cargo'])) {
+            $this->cargo_visador = $datosVisador['cargo'];
+        }
+
+        $this->save();
+    }
+
+    /**
      * Registra el rechazo de la firma.
      */
     public function registrarRechazo(string $motivo, array $datosVisador = []): void
